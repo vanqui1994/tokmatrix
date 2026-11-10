@@ -69,6 +69,7 @@ WORKERS: Tuple[Worker, ...] = (
     Worker("dola-worker", "Video AI Dola", "Sản xuất video", "dola_routes", "TOKMATRIX_DOLA_WORKER"),
     Worker("compare-run-*", "Tác vụ Video Studio", "Sản xuất video", "compare_native", note="check/render/vo/fit đang chạy"),
     # Hệ thống
+    Worker("gpm-playwright-bg-loop", "Vòng lặp Playwright nền (GPM)", "Hệ thống", "browser_engine", default_on=False, note="chỉ chạy khi dùng trình duyệt GPM"),
     Worker("notify-sender", "Gửi thông báo Telegram", "Hệ thống", "notify", "TOKMATRIX_NOTIFY"),
     Worker("notify-watcher", "Theo dõi sự kiện để báo", "Hệ thống", "notify", "TOKMATRIX_NOTIFY"),
 )

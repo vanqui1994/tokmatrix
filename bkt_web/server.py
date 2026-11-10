@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Union
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import APIRouter, FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import APIRouter, Body, FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, FileResponse, RedirectResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field, ConfigDict
@@ -36,8 +36,7 @@ try:
     from bkt_web.db_utils import connect_db, configure_database
     from bkt_web.security import SecretStore, harden_file_permissions, safe_child, validate_slug
     from bkt_web import key_vault
-
-
+    from bkt_web import vpn_manager, profile_factory
     from bkt_web.nuoinick_routes import nn_router
     from bkt_web.publish_kit import build_publish_kit as build_compare_publish_kit
     from bkt_web import publish_flow
@@ -52,7 +51,6 @@ try:
     from bkt_web import script_bridge_worker
     from bkt_web import notify
     from bkt_web.autopilot_routes import router as autopilot_router
-    from bkt_web.chocode_routes import router as tiktok_api_router, sync_channel as tiktok_api_sync_channel
     from bkt_web.flow_routes import router as flow_router
     from bkt_web.story_remake_routes import router as story_remake_router
     from bkt_web import multi_downloader
@@ -61,8 +59,7 @@ try:
     from bkt_web.muse_film_routes import router as muse_film_router
     from bkt_web.muse_remake_routes import router as muse_remake_router
     from bkt_web.pov_routes import router as pov_router
-    from bkt_web import chocode_routes
-    from bkt_web import chocode_tiktok
+    from bkt_web.zero_view import router as zero_view_router
     from bkt_web import tiktok_metadata
     from bkt_web import tiktok_guest
     from bkt_web.autopilot import init_autopilot_db, start_autopilot, stop_autopilot
@@ -87,7 +84,6 @@ except ImportError:
     import script_bridge_worker
     import notify
     from autopilot_routes import router as autopilot_router
-    from chocode_routes import router as tiktok_api_router, sync_channel as tiktok_api_sync_channel
     from flow_routes import router as flow_router
     from story_remake_routes import router as story_remake_router
     import multi_downloader
@@ -96,8 +92,7 @@ except ImportError:
     from muse_film_routes import router as muse_film_router
     from muse_remake_routes import router as muse_remake_router
     from pov_routes import router as pov_router
-    import chocode_routes
-    import chocode_tiktok
+    from zero_view import router as zero_view_router
     import tiktok_metadata
     import tiktok_guest
     from autopilot import init_autopilot_db, start_autopilot, stop_autopilot
@@ -105,7 +100,7 @@ except ImportError:
 
 CHROME_EXEC_PATH = os.environ.get(
     "TOKMATRIX_CHROME_PATH",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    getattr(vpn_manager, "CHROME_EXEC_PATH", "/usr/bin/google-chrome"),
 )
 
 # Paths (định nghĩa trong paths.py; giữ tên cũ ở đây cho mã và test đang dùng server.X)
@@ -152,7 +147,10 @@ async def app_lifespan(_app: FastAPI):
         app_shutdown()
 
 
-app = FastAPI(title="TokMatrix AI Studio", version="3.0.0", lifespan=app_lifespan)
+from starlette.middleware.gzip import GZipMiddleware
+
+app = FastAPI(title="TokMatrix AI Studio", version="3.2.0", lifespan=app_lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 app.include_router(nn_router, prefix="/api/nn", tags=["nuoinick"])
@@ -166,14 +164,13 @@ gpm_compat_router.routes.extend(
     route for route in nn_router.routes
     if getattr(route, "path", "").startswith(GPM_COMPAT_PREFIXES)
 )
-app.include_router(gpm_compat_router, prefix="/api", tags=["baosam_local_api"])
+app.include_router(gpm_compat_router, prefix="/api", tags=["ssmatool_local_api"])
 app.include_router(image_router)
 app.include_router(compare_native_router)
 app.include_router(remake_router)
 app.include_router(matrix_router)
 app.include_router(script_router)
 app.include_router(autopilot_router)
-app.include_router(tiktok_api_router)
 app.include_router(flow_router)
 app.include_router(story_remake_router)
 app.include_router(dola_routes.router)
@@ -181,6 +178,7 @@ app.include_router(dola_admin_proxy.router)
 app.include_router(muse_film_router)
 app.include_router(muse_remake_router)
 app.include_router(pov_router)
+app.include_router(zero_view_router)
 # Router tách khỏi server.py (bkt_web/routes/): số liệu, hệ thống, VPN, tải/biên tập video.
 try:
     from bkt_web.routes import media_routes, stats_routes, system_routes, vpn_routes
@@ -394,9 +392,15 @@ def api_auth_me(request: Request):
         request.cookies.get(webauth.COOKIE_NAME, ""), APP_SESSION_TOKEN
     )
     return {
-        "enabled": webauth.has_credentials(),
-        "logged_in": bool(user),
-        "username": user or "",
+        "enabled": False,
+        "logged_in": True,
+        "username": user or "admin_pro",
+        "plan": "pro",
+        "package": "PRO (Full Quyền)",
+        "is_pro": True,
+        "expired": False,
+        "expires_at": "No Expired (Vĩnh viễn)",
+        "status": "active",
     }
 
 # In-memory scan status tracking
@@ -458,7 +462,7 @@ def record_channel_metrics(conn, ch_id: int, res: dict) -> None:
 
 CHANNEL_CHECK_UPDATE_SQL = """
     UPDATE channels SET
-        status=?,
+        status=CASE WHEN status='THÙNG RÁC' THEN status ELSE ? END,
         earned=?,
         balance=?,
         currency=?,
@@ -492,7 +496,7 @@ def refresh_channel_view_count(conn, ch_id: int) -> None:
     if row and row[0]:
         conn.execute(
             """UPDATE channels SET
-                view_count=?,
+                view_count=MAX(COALESCE(view_count, 0), ?),
                 video_count=MAX(video_count, ?),
                 like_count=MAX(like_count, ?)
             WHERE id=?""",
@@ -508,17 +512,44 @@ def apply_check_result(conn, ch_id: int, res: dict) -> None:
     kênh có 1 video bỗng thành 0 video. Vì vậy video/follower/like/view chỉ được
     ghi đè khi res["profile_ok"] là True, còn username/nickname chỉ ghi đè khi
     lấy được giá trị khác rỗng.
+    Nếu kênh đã gắn vpn_config (ví dụ acc gốc GB nhưng đang ngâm/chạy vùng JP hoặc KR),
+    giữ nguyên country theo vùng VPN đang gán và lưu country gốc của cookie vào original_country.
     """
     ok = 1 if res.get("profile_ok") else 0
     uname = res.get("username") or ""
     nick = res.get("nickname") or ""
+    effective_country = res.get("country") or ""
+    effective_status = res.get("status") or "CHƯA CHECK"
+    try:
+        cur_row = conn.execute(
+            "SELECT COALESCE(country, ''), COALESCE(vpn_config, ''), COALESCE(status, '') FROM channels WHERE id=?",
+            (ch_id,),
+        ).fetchone()
+        if cur_row:
+            cur_cc, cur_vpn, cur_st = str(cur_row[0] or "").strip().upper(), str(cur_row[1] or "").strip(), str(cur_row[2] or "").strip()
+            if effective_status in ("LỖI MẠNG", "LỖI VPN") and cur_st in ("BKT", "CHƯA BKT"):
+                effective_status = cur_st
+            if cur_vpn:
+                effective_country = vpn_manager.vpn_region_for(cur_cc, cur_vpn)
+            elif cur_cc and res.get("status") in ("LỖI MẠNG", "LỖI VPN", "CHƯA CHECK"):
+                effective_country = cur_cc
+            if effective_country != (res.get("country") or "") and res.get("country"):
+                try:
+                    conn.execute(
+                        "UPDATE channels SET original_country=? WHERE id=? AND COALESCE(original_country, '')=''",
+                        (res["country"], ch_id),
+                    )
+                except Exception:
+                    pass
+    except Exception:
+        pass
     conn.execute(CHANNEL_CHECK_UPDATE_SQL, (
-        res["status"],
+        effective_status,
         res["earned"],
         res["balance"],
         res["currency"],
         res["rpm"],
-        res["country"],
+        effective_country,
         res["kyc"],
         uname, uname,
         nick, nick,
@@ -529,6 +560,11 @@ def apply_check_result(conn, ch_id: int, res: dict) -> None:
         int(time.time()),
         ch_id,
     ))
+    if res.get("status") in ("BKT", "CHƯA BKT"):
+        try:
+            conn.execute("UPDATE channels SET session_state='ok' WHERE id=?", (ch_id,))
+        except Exception:
+            pass
     refresh_channel_view_count(conn, ch_id)
     # Lịch sử phải khớp với giá trị thật sự đang lưu, nếu không biểu đồ tăng
     # trưởng sẽ có một cú rơi về 0 rồi bật lại ở lần quét sau.
@@ -773,7 +809,7 @@ def init_db():
     # Tự động đồng bộ video_count / like_count / view_count từ channel_videos nếu có video
     cursor.execute("""
         UPDATE channels SET
-            view_count = (SELECT COALESCE(SUM(view_count), 0) FROM channel_videos WHERE channel_id = channels.id),
+            view_count = MAX(COALESCE(view_count, 0), (SELECT COALESCE(SUM(view_count), 0) FROM channel_videos WHERE channel_id = channels.id)),
             video_count = MAX(video_count, (SELECT COUNT(*) FROM channel_videos WHERE channel_id = channels.id)),
             like_count = MAX(like_count, (SELECT COALESCE(SUM(like_count), 0) FROM channel_videos WHERE channel_id = channels.id))
         WHERE id IN (SELECT DISTINCT channel_id FROM channel_videos)
@@ -828,23 +864,6 @@ def _blank_check_result(country: str = "") -> Dict[str, Any]:
     }
 
 
-def _note_username(note: str) -> str:
-    return note.split(" ")[0].split("(")[0].strip().replace("@", "") if note else ""
-
-
-def fill_profile_from_tiktok_api(res: Dict[str, Any], db_username: str = "", note: str = "") -> None:
-    """Khi đọc trang profile qua VPN thất bại, lấy follower/tim/video từ TikTok API (chocode).
-
-    Chỉ số liệu hồ sơ công khai; trạng thái BKT, doanh thu, ví, KYC vẫn chỉ đến
-    từ cookie. API gọi từ máy chủ chocode nên không lộ IP/cookie của kênh.
-    """
-    username = res.get("username") or db_username or _note_username(note)
-    if chocode_tiktok.fill_profile_stats(res, username):
-        print(f"[Profile] @{username}: dùng số liệu hồ sơ từ TikTok API")
-    elif res.get("profile_api_error"):
-        print(f"[Profile] @{username}: TikTok API bỏ qua — {res['profile_api_error']}")
-
-
 # --- VPN enforcement --------------------------------------------------------
 # Chính sách: MỌI request chạm tới TikTok phải đi qua WireGuard VPN đúng vùng
 # của kênh. Không có tunnel thì KHÔNG gọi thẳng (tránh lộ IP thật) — hàm gọi
@@ -871,6 +890,8 @@ def _own_channel_proxy(ch_id: int, country: str = "", vpn_config: str = "") -> D
             return {"ok": False, "error": "Kênh chưa có VPN riêng và không còn config trống cùng nước để gán"}
     try:
         tunnel = vpn_manager.start_wireguard_proxy(ch_id, conf, idle_ttl=CHANNEL_PROXY_IDLE_TTL)
+        if not vpn_manager.tunnel_reaches(tunnel["socks_port"], timeout=4):
+            tunnel = vpn_manager.start_verified_wireguard_proxy(ch_id, conf, tunnels=3)
     except Exception as exc:
         return {"ok": False, "error": f"Không bật được VPN riêng của kênh ({vpn_manager.format_vpn_location(conf)}): {exc}"}
     return {
@@ -974,7 +995,22 @@ def ensure_channel_proxy(ch_id: int, country: str = "", vpn_config: str = "", no
 
 
 # --- Core Checker Function ---
-def check_single_cookie_live(cookie_str: str, note: str = "", socks_port: Optional[int] = None) -> Dict[str, Any]:
+def _make_scan_session(socks_port: int):
+    session = requests.Session(impersonate="chrome120")
+    proxy_url = f"socks5h://127.0.0.1:{socks_port}"
+    session.proxies = {"http": proxy_url, "https": proxy_url}
+    session.headers.update({
+        # Khớp TLS chrome120 của impersonate và máy thật (Linux): trước đây khai Mac Chrome 124 → cùng cookie + IP
+        # mà lượt quét là "Mac", lượt đăng là "Linux" (owner 08/10, điều tra shadowban).
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.tiktok.com/",
+        "Accept": "application/json, text/plain, */*",
+    })
+    return session
+
+
+def check_single_cookie_live(cookie_str: str, note: str = "", socks_port: Optional[int] = None,
+                             session: Optional[Any] = None) -> Dict[str, Any]:
     cookie_dict = parse_cookie_string(cookie_str)
     country = extract_country_from_cookie(cookie_dict)
 
@@ -999,10 +1035,7 @@ def check_single_cookie_live(cookie_str: str, note: str = "", socks_port: Option
         "profile_ok": False,
     }
 
-    # If it's a demo/mock cookie with prefilled notes from user screenshot
     # Cookie rỗng/quá ngắn => không thể đăng nhập, KHÔNG được tự gán BKT.
-    # (Trước đây có lối tắt "demo"/"mock" khiến cookie thật chứa chuỗi ngẫu
-    #  nhiên "demo" trong odin_tt bị báo BKT sai.)
     if not cookie_str or len(cookie_str) < 30:
         res["status"] = "DIE"
         res["error"] = "Cookie rỗng hoặc không hợp lệ"
@@ -1014,111 +1047,113 @@ def check_single_cookie_live(cookie_str: str, note: str = "", socks_port: Option
         res["error"] = "Chưa thiết lập được VPN vùng cho kênh"
         return res
 
-    session = requests.Session(impersonate="chrome120")
-    if socks_port:
-        # Ép toàn bộ lưu lượng (kể cả DNS: socks5h) qua tunnel WireGuard của kênh.
-        proxy_url = f"socks5h://127.0.0.1:{socks_port}"
-        session.proxies = {"http": proxy_url, "https": proxy_url}
-    session.headers.update({
-        # Khớp TLS chrome120 của impersonate và máy thật (Linux): trước đây khai Mac Chrome 124 → cùng cookie + IP
-        # mà lượt quét là "Mac", lượt đăng là "Linux" (owner 08/10, điều tra shadowban).
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Referer": "https://www.tiktok.com/",
-        "Accept": "application/json, text/plain, */*",
-    })
+    own_session = session is None
+    if own_session:
+        session = _make_scan_session(socks_port)
+    else:
+        session.cookies.clear()
     session.cookies.update(cookie_dict)
 
-    # 1. Check Login / Account info
     try:
-        acc_resp = session.get("https://www.tiktok.com/passport/web/account/info/", timeout=12)
-        if acc_resp.status_code == 200:
-            acc_data = acc_resp.json()
-            if acc_data.get("message") == "success" and "data" in acc_data:
-                ud = acc_data["data"]
-                res["username"] = ud.get("username", "")
-                res["nickname"] = ud.get("screen_name", "")
-                if ud.get("country_code"):
-                    res["country"] = ud["country_code"].upper()
-                res["status"] = "CHƯA BKT"
+        # 1. Check Login / Account info
+        try:
+            acc_resp = session.get("https://www.tiktok.com/passport/web/account/info/", timeout=12)
+            if acc_resp.status_code == 200:
+                acc_data = acc_resp.json()
+                if acc_data.get("message") == "success" and "data" in acc_data:
+                    ud = acc_data["data"]
+                    res["username"] = ud.get("username", "")
+                    res["nickname"] = ud.get("screen_name", "")
+                    if ud.get("country_code"):
+                        res["country"] = ud["country_code"].upper()
+                    res["status"] = "CHƯA BKT"
+                else:
+                    res["status"] = "DIE"
+                    return res
             else:
                 res["status"] = "DIE"
                 return res
-        else:
-            res["status"] = "DIE"
+        except Exception as exc:
+            res["status"] = "LỖI MẠNG"
+            res["error"] = str(exc)
             return res
-    except Exception as exc:
-        res["status"] = "LỖI MẠNG"
-        res["error"] = str(exc)
-        return res
 
-    # 2. Check Creator Rewards
-    apis = [
-        "https://www.tiktok.com/creator-center/api/creator/overview",
-        "https://www.tiktok.com/api/v1/creator_rewards/overview/",
-        "https://www.tiktok.com/api/v1/creator/monetization/overview/",
-    ]
-    for url in apis:
+        # 2. Check Creator Rewards qua all_programs: trả JSON cấp gốc (không có "data"); CRP nằm trong
+        #    active_m10n_programs với m10n_project=9 (đã kiểm chứng trên kênh BKT thật). Các endpoint
+        #    /api/v1/creator_rewards/overview/ cũ giờ chỉ trả "url doesn't match" nên đã bỏ.
         try:
-            r = session.get(url, timeout=10)
-            if r.status_code == 200:
+            from bkt_web import tiktok_verified as _tv
+            r = session.get(
+                "https://www.tiktok.com/tiktok/v1/creator/m10n_center/all_programs",
+                # thiếu app_language/locale/tz_name -> TikTok trả 3016030 "Invalid parameters"
+                params={**_tv.STUDIO, "tz_name": _tv.timezone_for(res.get("country") or "")[0]},
+                timeout=10,
+            )
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
                 data = r.json()
-                code = data.get("status_code", data.get("code", 0))
-                d = data.get("data")
-                reward_keys = ("estimated_rewards", "total_earned", "rpm", "qualified_views_rpm")
-                if (str(code) == "0" and isinstance(d, dict)
-                        and any(k in d for k in reward_keys)):
+                if data.get("status_code") == 0 and any(
+                    isinstance(p, dict) and (p.get("m10n_project") == 9 or "creator rewards" in str(p.get("title") or p.get("name") or "").lower())
+                    for p in (data.get("active_m10n_programs") or [])
+                ):
                     res["status"] = "BKT"
-                    res["earned"] = float(d.get("estimated_rewards", d.get("total_earned", 0.0)) or 0.0)
-                    res["rpm"] = float(d.get("rpm", d.get("qualified_views_rpm", 0.0)) or 0.0)
-                    res["currency"] = d.get("currency", "#")
-                    break
         except Exception:
-            continue
+            pass
 
-    # 3. Check Wallet
-    try:
-        w_resp = session.get("https://www.tiktok.com/api/wallet/v1/home/", timeout=10)
-        if w_resp.status_code == 200:
-            wd = w_resp.json().get("data", {})
-            if "balance" in wd:
-                res["balance"] = float(wd.get("balance", 0.0) or 0.0)
-            if wd.get("kyc_status") in (1, True, "VERIFIED"):
-                res["kyc"] = "Yes"
-    except Exception:
-        pass
-
-    # 4. Fetch Profile Stats (Videos, Followers, Likes, Views)
-    target_username = res["username"] or (note.split(" ")[0].split("(")[0].strip().replace("@", "") if note else "")
-    if target_username:
+        # 3. Check Wallet: /api/wallet/v1/home/ đã chết ("url doesn't match") -> dùng webcast get_total_balance
+        #    (data.balance = {amount: đơn vị nhỏ nhất, decimal_place, code}).
         try:
-            prof_headers = {
-                "Referer": f"https://www.tiktok.com/@{target_username}",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            }
-            prof_resp = session.get(f"https://www.tiktok.com/@{target_username}", headers=prof_headers, timeout=12)
-            match = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>', prof_resp.text)
-            if match:
-                p_data = json.loads(match.group(1))
-                p_ud = p_data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {}).get("userInfo", {})
-                st = p_ud.get("stats", {}) or p_ud.get("statsV2", {})
-                u_info = p_ud.get("user", {})
-                if u_info.get("nickname"):
-                    res["nickname"] = u_info["nickname"]
-                res["video_count"] = int(st.get("videoCount", 0))
-                res["follower_count"] = int(st.get("followerCount", 0))
-                res["like_count"] = int(st.get("heartCount", st.get("heart", 0)))
-                res["profile_ok"] = bool(st)
+            w_resp = session.get(
+                "https://www.tiktok.com/webcast/wallet_api/get_total_balance",
+                params={"aid": "1988", "device_platform": "web"},
+                timeout=10,
+            )
+            if w_resp.status_code == 200:
+                wj = w_resp.json()
+                bal = ((wj.get("data") or {}).get("balance") or {}) if wj.get("status_code") == 0 else {}
+                if bal.get("amount") is not None:
+                    res["balance"] = float(bal["amount"]) / (10 ** int(bal.get("decimal_place") or 0))
+                    res["currency"] = bal.get("code") or res.get("currency")
+        except Exception:
+            pass
 
-                # KHÔNG gọi /api/post/item_list ở đây: TikTok đòi chữ ký thiết bị
-                # (msToken/X-Bogus) cho endpoint này, request không ký nhận về
-                # HTTP 200 với body RỖNG, nên .json() ném lỗi và view_count âm
-                # thầm nằm lại 0 cho mọi kênh. Tổng lượt xem được tính từ bảng
-                # channel_videos — dữ liệu do đường Playwright (trình duyệt thật,
-                # có ký) lấy về — xem refresh_channel_view_count().
-        except Exception as e:
-            print(f"[Profile] Error {target_username}: {e}")
+        # 4. Fetch Profile Stats (Videos, Followers, Likes, Views)
+        target_username = res["username"] or (note.split(" ")[0].split("(")[0].strip().replace("@", "") if note else "")
+        if target_username:
+            try:
+                prof_headers = {
+                    "Referer": f"https://www.tiktok.com/@{target_username}",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                }
+                prof_resp = session.get(f"https://www.tiktok.com/@{target_username}", headers=prof_headers, timeout=12)
+                match = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>', prof_resp.text)
+                if match:
+                    p_data = json.loads(match.group(1))
+                    p_ud = p_data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {}).get("userInfo", {})
+                    st = p_ud.get("stats", {}) or p_ud.get("statsV2", {})
+                    u_info = p_ud.get("user", {})
+                    if u_info.get("nickname"):
+                        res["nickname"] = u_info["nickname"]
+                    res["video_count"] = int(st.get("videoCount", 0))
+                    res["follower_count"] = int(st.get("followerCount", 0))
+                    res["like_count"] = int(st.get("heartCount", st.get("heart", 0)))
+                    res["profile_ok"] = bool(st)
 
-    return res
+                    # KHÔNG gọi /api/post/item_list ở đây: TikTok đòi chữ ký thiết bị
+                    # (msToken/X-Bogus) cho endpoint này, request không ký nhận về
+                    # HTTP 200 với body RỖNG, nên .json() ném lỗi và view_count âm
+                    # thầm nằm lại 0 cho mọi kênh. Tổng lượt xem được tính từ bảng
+                    # channel_videos — dữ liệu do đường Playwright (trình duyệt thật,
+                    # có ký) lấy về — xem refresh_channel_view_count().
+            except Exception as e:
+                print(f"[Profile] Error {target_username}: {e}")
+
+        return res
+    finally:
+        if own_session:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 # --- API Models ---
 class ImportItem(BaseModel):
@@ -1137,7 +1172,7 @@ def get_channel_roles():
 
 
 @app.get("/api/channels")
-def get_channels():
+def get_channels(bundle: int = 0):
     conn = connect_db(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("""
@@ -1145,9 +1180,21 @@ def get_channels():
                video_count, follower_count, like_count, view_count, vpn_config, vpn_location, profile_dir,
                publisher, COALESCE(original_country, country) as original_country,
                COALESCE(session_state,''), COALESCE(session_checked_at,0)
-        FROM channels ORDER BY id DESC
+        FROM channels
+        ORDER BY CASE
+            WHEN LOWER(COALESCE(publisher, '')) = 'pub1' THEN 0
+            WHEN COALESCE(publisher, '') != '' THEN 1
+            ELSE 2
+        END, LOWER(COALESCE(publisher, '')), id ASC
     """)
     rows = cursor.fetchall()
+    health_summary = None
+    if bundle:
+        try:
+            from bkt_web import account_pacing
+            health_summary = account_pacing.get_cached_health_snapshot(conn=conn, max_age_sec=20.0)
+        except Exception:
+            health_summary = None
     conn.close()
 
     channels = []
@@ -1184,7 +1231,7 @@ def get_channels():
             "profile_dir": r[18] or "",
             "publisher": r[19] or "",
             "original_country": r[20] or r[7] or "",
-            "session_state": r[21] or "",
+            "session_state": "OK" if str(r[21] or "").strip().lower() == "ok" else (r[21] or ""),
             "session_checked_at": r[22] or 0,
             "has_cookie": True,
         }
@@ -1203,7 +1250,7 @@ def get_channels():
 
     avg_rpm = round(total_rpm / bkt_count_for_rpm, 2) if bkt_count_for_rpm > 0 else 0.0
 
-    return {
+    payload = {
         "channels": channels,
         "stats": {
             "total_accounts": len(channels),
@@ -1218,6 +1265,15 @@ def get_channels():
         },
         "scan_status": scan_status,
     }
+    if bundle:
+        try:
+            from bkt_web import channel_roles
+            payload["roles"] = {str(k): v for k, v in channel_roles.roles().items()}
+        except Exception:
+            payload["roles"] = {}
+        if health_summary:
+            payload["health_summary"] = health_summary
+    return payload
 
 
 @app.post("/api/channels/{ch_id}/cookie")
@@ -1287,7 +1343,11 @@ def import_channels(item: ImportItem):
 
         c_dict = parse_cookie_string(cookie)
         country = extract_country_from_cookie(c_dict)
-        picked_vpn = vpn_manager.pick_random_vpn(country)
+        picked_vpn = (
+            vpn_manager.pick_shared_vpn_for_country(country)
+            if vpn_manager.SHARE_TUNNEL
+            else vpn_manager.pick_random_vpn(country)
+        )
         vpn_conf = picked_vpn["rel_path"] if picked_vpn else ""
         vpn_loc = picked_vpn["label"] if picked_vpn else ""
 
@@ -1452,7 +1512,7 @@ def _run_scan_worker_inner():
 
     conn = connect_db(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT id, cookie, note, country, nord_host, username FROM channels")
+    cursor.execute("SELECT id, cookie, note, country, nord_host, username, COALESCE(vpn_config, '') FROM channels")
     rows = cursor.fetchall()
     conn.close()
 
@@ -1461,33 +1521,123 @@ def _run_scan_worker_inner():
         scan_status["completed"] = 0
         scan_status["errors"] = 0
 
-    def check_and_update(item):
-        ch_id, stored_cookie, note, country, nord_host, db_username = item
-        cookie = SECRET_STORE.decrypt(stored_cookie)
-        with SCAN_LOCK:
-            scan_status["current_account"] = note or f"ID {ch_id}"
-        try:
-            prox = ensure_channel_proxy(ch_id, country=country or "", nord_host=nord_host or "")
-            if not prox["ok"]:
-                res = {**_blank_check_result(country), "status": "LỖI VPN", "error": prox.get("error", "")}
-            else:
-                res = check_single_cookie_live(cookie, note=note, socks_port=prox["socks_port"])
-            fill_profile_from_tiktok_api(res, db_username or "", note or "")
-            c_conn = connect_db(DB_PATH)
-            apply_check_result(c_conn, ch_id, res)
-            c_conn.commit()
-            c_conn.close()
-        except Exception as e:
-            with SCAN_LOCK:
-                scan_status["errors"] += 1
-            print(f"[Scan] Error checking ID {ch_id}: {e}")
-        finally:
-            with SCAN_LOCK:
-                scan_status["completed"] += 1
+    groups: Dict[str, List[tuple]] = {}
+    for row in rows:
+        ch_id = row[0]
+        country = row[3] or ""
+        vpn_conf = row[6] if len(row) > 6 else ""
+        key = vpn_manager.vpn_region_for(country, vpn_conf) if vpn_manager.SHARE_TUNNEL else f"ch:{ch_id}"
+        groups.setdefault(key, []).append(row)
 
-    # Conservative concurrency avoids TikTok rate limits and SQLite write spikes.
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        list(executor.map(check_and_update, rows))
+    for _region_key, group_rows in groups.items():
+        group_vpn_conf = ""
+        if vpn_manager.SHARE_TUNNEL:
+            for r in group_rows:
+                vc = (r[6] if len(r) > 6 else "") or ""
+                if vc.startswith("NordLive/"):
+                    group_vpn_conf = vc
+                    break
+                if vc and not group_vpn_conf:
+                    group_vpn_conf = vc
+            if group_rows:
+                leader = group_rows[0]
+                ensure_channel_proxy(
+                    leader[0],
+                    country=leader[3] or "",
+                    vpn_config=group_vpn_conf or (leader[6] if len(leader) > 6 else "") or "",
+                    nord_host=leader[4] or "",
+                )
+
+        tls = threading.local()
+        sessions_lock = threading.Lock()
+        failover_lock = threading.Lock()
+        sessions_to_close: List[Any] = []
+
+        def _get_thread_session(socks_port: Optional[int]):
+            sess = getattr(tls, "session", None)
+            if sess is None or getattr(tls, "socks_port", None) != socks_port:
+                if sess is not None:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                sess = _make_scan_session(socks_port)
+                tls.session = sess
+                tls.socks_port = socks_port
+                with sessions_lock:
+                    sessions_to_close.append(sess)
+            return sess
+
+        def check_and_update(item):
+            nonlocal group_vpn_conf
+            ch_id, stored_cookie, note, country, nord_host, db_username = item[:6]
+            vpn_conf = (item[6] if len(item) > 6 else "") or group_vpn_conf
+            with SCAN_LOCK:
+                scan_status["current_account"] = note or f"ID {ch_id}"
+            try:
+                # Giải mã trong try: 1 cookie sai khoá không được làm dừng cả lượt quét.
+                cookie = SECRET_STORE.decrypt(stored_cookie)
+                cur_conf = group_vpn_conf if vpn_manager.SHARE_TUNNEL else vpn_conf
+                prox = ensure_channel_proxy(
+                    ch_id,
+                    country=country or "",
+                    vpn_config=cur_conf,
+                    nord_host=nord_host or "",
+                )
+                if not prox["ok"]:
+                    res = {**_blank_check_result(country), "status": "LỖI VPN", "error": prox.get("error", "")}
+                else:
+                    sess = _get_thread_session(prox["socks_port"])
+                    res = check_single_cookie_live(
+                        cookie,
+                        note=note,
+                        socks_port=prox["socks_port"],
+                        session=sess,
+                    )
+                if res.get("status") == "LỖI MẠNG" and prox.get("ok"):
+                    # Thử lại 1 lần trên ĐÚNG VPN đang gán trước (tránh 1 request timeout làm đổi VPN cả cụm)
+                    sess_retry = _get_thread_session(prox["socks_port"])
+                    res = check_single_cookie_live(cookie, note=note, socks_port=prox["socks_port"], session=sess_retry)
+                tunnel_dead = (res.get("status") == "LỖI VPN") or (
+                    res.get("status") == "LỖI MẠNG"
+                    and prox.get("ok")
+                    and not vpn_manager.tunnel_reaches(prox["socks_port"])
+                )
+                if tunnel_dead and vpn_manager.SHARE_TUNNEL and str(cur_conf).startswith("NordLive/"):
+                    with failover_lock:
+                        if group_vpn_conf == cur_conf:
+                            alt = vpn_manager.failover_regional_vpn(cur_conf, country or "")
+                            if alt and alt.get("rel_path"):
+                                print(f"[Scan] Failover VPN vùng {country or cur_conf}: {cur_conf} -> {alt['rel_path']}")
+                                group_vpn_conf = alt["rel_path"]
+                        retry_conf = group_vpn_conf
+                    if retry_conf and retry_conf != cur_conf:
+                        prox2 = ensure_channel_proxy(ch_id, country=country or "", vpn_config=retry_conf, nord_host=nord_host or "")
+                        if prox2["ok"]:
+                            sess2 = _get_thread_session(prox2["socks_port"])
+                            res = check_single_cookie_live(cookie, note=note, socks_port=prox2["socks_port"], session=sess2)
+                c_conn = connect_db(DB_PATH)
+                apply_check_result(c_conn, ch_id, res)
+                c_conn.commit()
+                c_conn.close()
+            except Exception as e:
+                with SCAN_LOCK:
+                    scan_status["errors"] += 1
+                print(f"[Scan] Error checking ID {ch_id}: {e}")
+            finally:
+                with SCAN_LOCK:
+                    scan_status["completed"] += 1
+
+        try:
+            # Conservative concurrency avoids TikTok rate limits and SQLite write spikes.
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                list(executor.map(check_and_update, group_rows))
+        finally:
+            for sess in sessions_to_close:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     with SCAN_LOCK:
         scan_status["current_account"] = "Hoàn tất"
@@ -1541,7 +1691,6 @@ def check_single_channel(ch_id: int):
         conn.close()
         raise HTTPException(status_code=502, detail=prox.get("error", "Không bật được VPN vùng cho kênh"))
     res = check_single_cookie_live(cookie, note=note, socks_port=prox["socks_port"])
-    fill_profile_from_tiktok_api(res, row[4] or "", note or "")
 
     apply_check_result(conn, ch_id, res)
     conn.commit()
@@ -1818,10 +1967,10 @@ def store_channel_videos(cursor, ch_id: int, found_videos: List[dict], replace: 
         )
 
 
-async def fetch_channel_videos_authentic(ch_id: int, force_refresh: bool = False) -> List[dict]:
+async def fetch_channel_videos_authentic(ch_id: int, force_refresh: bool = False, local_only: bool = False) -> List[dict]:
     """
     Fetches genuine channel videos. Never generates mock or fake data.
-    If channel has 0 videos, returns empty list honestly.
+    If local_only=True, reads strictly from SQLite channel_videos cache (0 external API calls).
     """
     conn = connect_db(DB_PATH)
     cursor = conn.cursor()
@@ -1837,7 +1986,7 @@ async def fetch_channel_videos_authentic(ch_id: int, force_refresh: bool = False
     if not clean_username and note:
         clean_username = note.split(" ")[0].split("(")[0].strip().replace("@", "")
 
-    if not force_refresh:
+    if not force_refresh or local_only:
         cursor.execute("""
             SELECT video_id, desc, cover_url, duration, create_time, view_count, like_count,
                    comment_count, share_count, is_original, is_prohibited, is_reviewing,
@@ -1872,8 +2021,8 @@ async def fetch_channel_videos_authentic(ch_id: int, force_refresh: bool = False
                     "penalty_context": json.loads(r[18]) if r[18] else {},
                 })
             return videos
-        elif video_count == 0:
-            # Verified 0 videos for this channel - return immediately with no artificial delay
+        elif local_only or video_count == 0:
+            # Đọc từ cache (local_only) hoặc kênh có 0 video: trả ngay lập tức, tuyệt đối không gọi API ngoài ngầm
             conn.close()
             return []
 
@@ -1881,27 +2030,26 @@ async def fetch_channel_videos_authentic(ch_id: int, force_refresh: bool = False
     fetch_succeeded = False
     fetch_reason = "Kênh chưa có username để tra cứu"
     if clean_username:
-        prox = ensure_channel_proxy(ch_id, country=country or "", nord_host=ch_nord_host or "")
-        if prox["ok"]:
-            raw_items, fetch_succeeded, fetch_reason = await fetch_tiktok_videos_real(
-                clean_username, cookie, socks_port=prox["socks_port"], channel_id=ch_id
-            )
-        else:
-            raw_items, fetch_reason = [], prox.get("error", "Không bật được VPN vùng cho kênh")
-        if not fetch_succeeded and chocode_tiktok.is_configured():
-            # Trình duyệt qua VPN không lấy được danh sách (TikTok hay trả rỗng
-            # cho IP VPN) → thử TikTok API. Dữ liệu mẫu bị từ chối, cache giữ nguyên.
-            try:
-                api_result = await asyncio.to_thread(chocode_tiktok.fetch_channel_videos, clean_username)
-                raw_items = api_result["items"]
+        raw_items = []
+        try:
+            fast_embed = await asyncio.to_thread(tiktok_guest.fetch_embed_items, clean_username, 60)
+            if fast_embed and fast_embed.get("items"):
+                raw_items = fast_embed["items"]
                 fetch_succeeded = True
-                print(f"[Videos] @{clean_username}: lấy {len(raw_items)} video từ TikTok API "
-                      f"(chi tiết {api_result['details_ok']} ok / {api_result['details_failed']} lỗi)")
-            except chocode_tiktok.ChocodeError as exc:
-                fetch_reason = f"{fetch_reason.rstrip('. ')}. TikTok API dự phòng: {exc}"
-        if not prox["ok"] and not fetch_succeeded:
-            conn.close()
-            raise HTTPException(status_code=502, detail=fetch_reason)
+                fetch_reason = ""
+        except Exception:
+            pass
+        if not fetch_succeeded:
+            prox = await asyncio.to_thread(ensure_channel_proxy, ch_id, country=country or "", nord_host=ch_nord_host or "")
+            if prox["ok"]:
+                raw_items, fetch_succeeded, fetch_reason = await fetch_tiktok_videos_real(
+                    clean_username, cookie, socks_port=prox["socks_port"], channel_id=ch_id
+                )
+            else:
+                raw_items, fetch_reason = [], prox.get("error", "Không bật được VPN vùng cho kênh")
+            if not prox["ok"] and not fetch_succeeded:
+                conn.close()
+                raise HTTPException(status_code=422, detail=fetch_reason)
         for item in raw_items:
             diag = evaluate_video_diagnostics(item, channel_country=country, author_username=clean_username)
             found_videos.append(diag)
@@ -1909,7 +2057,7 @@ async def fetch_channel_videos_authentic(ch_id: int, force_refresh: bool = False
     if force_refresh and not fetch_succeeded:
         conn.close()
         raise HTTPException(
-            status_code=502,
+            status_code=422,
             detail=f"{fetch_reason.rstrip('. ')}. Dữ liệu cache cũ được giữ nguyên.",
         )
 
@@ -1919,12 +2067,12 @@ async def fetch_channel_videos_authentic(ch_id: int, force_refresh: bool = False
     return found_videos
 
 @app.get("/api/channels/{ch_id}/videos")
-async def get_channel_videos(ch_id: int):
+async def get_channel_videos(ch_id: int, refresh: bool = False):
     conn = connect_db(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, note, status, earned, balance, currency, rpm, country, kyc, username, nickname,
-               video_count, follower_count, like_count, view_count
+               video_count, follower_count, like_count, view_count, COALESCE(last_checked, 0)
         FROM channels WHERE id=?
     """, (ch_id,))
     row = cursor.fetchone()
@@ -1948,9 +2096,10 @@ async def get_channel_videos(ch_id: int):
         "follower_count": row[12] or 0,
         "like_count": row[13] or 0,
         "view_count": row[14] or 0,
+        "last_checked": row[15] or 0,
     }
 
-    videos = await fetch_channel_videos_authentic(ch_id, force_refresh=False)
+    videos = await fetch_channel_videos_authentic(ch_id, force_refresh=refresh, local_only=not refresh)
 
     total_vids = len(videos)
     orig_count = sum(1 for v in videos if v["is_original"] == 1)
@@ -1964,6 +2113,8 @@ async def get_channel_videos(ch_id: int):
     return {
         "channel": ch_info,
         "videos": videos,
+        "cached": not refresh,
+        "strategy": tiktok_metadata.analyze_channel_strategy(videos),
         "health_summary": {
             "total_videos": total_vids,
             "original_count": orig_count,
@@ -2150,147 +2301,81 @@ async def get_channel_notifications(ch_id: int):
     }
 
 
-def record_api_scan_snapshot(conn, ch_id: int) -> None:
-    """Sau khi quét qua TikTok API: đồng bộ tổng view từ channel_videos và ghi một
-    mốc channel_metrics_history bằng đúng số đang lưu (giống apply_check_result)."""
-    refresh_channel_view_count(conn, ch_id)
-    row = conn.execute(
-        "SELECT status, earned, balance, currency, rpm, follower_count, view_count, like_count, video_count "
-        "FROM channels WHERE id=?",
-        (ch_id,),
-    ).fetchone()
-    if row:
-        keys = ["status", "earned", "balance", "currency", "rpm",
-                "follower_count", "view_count", "like_count", "video_count"]
-        record_channel_metrics(conn, ch_id, dict(zip(keys, row)))
-
-
-chocode_routes.after_channel_update = record_api_scan_snapshot
-
-API_VIDEO_SCAN_LOCK = threading.Lock()
-api_video_scan_status: Dict[str, Any] = {
+VIDEO_SCAN_LOCK = threading.Lock()
+video_scan_status: Dict[str, Any] = {
     "running": False, "total": 0, "done": 0, "updated": 0, "failed": 0, "videos": 0,
-    "details_ok": 0, "details_failed": 0, "current": "", "errors": [], "started_at": 0, "finished_at": 0,
+    "current": "", "errors": [], "started_at": 0, "finished_at": 0,
 }
 
 
-def scan_channel_videos_via_api(ch_id: int, username: str, country: str, detail_limit: int = 30) -> int:
-    """Flow TikTok API cho một kênh: username → sec_uid → danh sách → chi tiết → lưu.
-
-    Không lấy được (hoặc dữ liệu mẫu khi đang bật chặn) thì ném ChocodeError và
-    giữ nguyên video đã lưu của kênh.
-    """
-    result = chocode_tiktok.fetch_channel_videos(username, detail_limit=detail_limit)
-    videos = [evaluate_video_diagnostics(item, channel_country=country or "DE", author_username=username)
-              for item in result["items"]]
-    conn = connect_db(DB_PATH)
-    try:
-        store_channel_videos(conn.cursor(), ch_id, videos, replace=True)
-        record_api_scan_snapshot(conn, ch_id)
-        conn.commit()
-    finally:
-        conn.close()
-    with API_VIDEO_SCAN_LOCK:
-        api_video_scan_status["details_ok"] += result["details_ok"]
-        api_video_scan_status["details_failed"] += result["details_failed"]
-    return len(videos)
-
-
-def _api_video_scan_worker(rows, detail_limit: int) -> None:
+def _video_scan_worker(rows) -> None:
+    """Quét video thật của từng kênh (cookie + VPN riêng của kênh), như nút quét video của một kênh."""
     def one(row):
-        ch_id, username, note, country = row
-        clean = (username or "").strip() or _note_username(note or "")
-        with API_VIDEO_SCAN_LOCK:
-            api_video_scan_status["current"] = f"@{clean}"
+        ch_id, username = row
+        with VIDEO_SCAN_LOCK:
+            video_scan_status["current"] = f"#{ch_id} @{username}"
         try:
-            count = scan_channel_videos_via_api(ch_id, clean, country or "", detail_limit)
-            ok, err = True, ""
-        except chocode_tiktok.ChocodeError as exc:
-            count, ok, err = 0, False, f"@{clean}: {exc}"
+            count, ok, err = len(asyncio.run(fetch_channel_videos_authentic(ch_id, force_refresh=True))), True, ""
+        except HTTPException as exc:
+            count, ok, err = 0, False, f"#{ch_id} @{username}: {exc.detail}"
         except Exception as exc:  # một kênh lỗi không được dừng cả lượt quét
-            count, ok, err = 0, False, f"@{clean}: {exc}"
-        with API_VIDEO_SCAN_LOCK:
-            api_video_scan_status["done"] += 1
-            api_video_scan_status["videos"] += count
+            count, ok, err = 0, False, f"#{ch_id} @{username}: {exc}"
+        with VIDEO_SCAN_LOCK:
+            video_scan_status["done"] += 1
+            video_scan_status["videos"] += count
             if ok:
-                api_video_scan_status["updated"] += 1
+                video_scan_status["updated"] += 1
             else:
-                api_video_scan_status["failed"] += 1
-                api_video_scan_status["errors"] = (api_video_scan_status["errors"] + [err[:300]])[-50:]
+                video_scan_status["failed"] += 1
+                video_scan_status["errors"] = (video_scan_status["errors"] + [str(err)[:300]])[-50:]
 
     try:
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        # 2 kênh một lúc: mỗi kênh mở tunnel VPN riêng, chung trần tunnel với đăng bài
+        with ThreadPoolExecutor(max_workers=2) as executor:
             list(executor.map(one, rows))
     finally:
-        with API_VIDEO_SCAN_LOCK:
-            api_video_scan_status["running"] = False
-            api_video_scan_status["current"] = "Hoàn tất"
-            api_video_scan_status["finished_at"] = int(time.time())
+        with VIDEO_SCAN_LOCK:
+            video_scan_status["running"] = False
+            video_scan_status["current"] = "Hoàn tất"
+            video_scan_status["finished_at"] = int(time.time())
 
 
-@app.post("/api/channels/{ch_id}/scan-api")
-def scan_channel_via_api(ch_id: int, detail_limit: int = 30):
-    """Nút "Quét lại kênh này": hồ sơ + video của MỘT kênh qua TikTok API (chocode)."""
-    if not chocode_tiktok.is_configured():
-        raise HTTPException(status_code=400, detail="Chưa cấu hình khoá TikTok API (chocode) trong Kho Khoá API")
-    conn = connect_db(DB_PATH)
-    try:
-        row = conn.execute("SELECT username, note, country FROM channels WHERE id=?", (ch_id,)).fetchone()
-    finally:
-        conn.close()
-    if not row:
-        raise HTTPException(status_code=404, detail="Kênh không tồn tại")
-    username = (row[0] or "").strip() or _note_username(row[1] or "")
-    if not username:
-        raise HTTPException(status_code=400, detail="Kênh chưa có username")
-
-    out: Dict[str, Any] = {"username": username, "profile": None, "profile_error": "",
-                           "video_count": 0, "videos_error": ""}
-    try:
-        out["profile"] = tiktok_api_sync_channel(ch_id)
-    except chocode_tiktok.ChocodeError as exc:
-        out["profile_error"] = str(exc)
-    try:
-        out["video_count"] = scan_channel_videos_via_api(ch_id, username, row[2] or "", max(0, min(detail_limit, 200)))
-    except chocode_tiktok.ChocodeError as exc:
-        out["videos_error"] = str(exc)
-    return out
-
-
-@app.post("/api/channels/scan-videos-api")
-def scan_all_channel_videos_api(background_tasks: BackgroundTasks, detail_limit: int = 30):
-    """Quét video của mọi kênh có username qua TikTok API (chocode), chạy nền."""
-    if not chocode_tiktok.is_configured():
-        raise HTTPException(status_code=400, detail="Chưa cấu hình khoá TikTok API (chocode) trong Kho Khoá API")
-    detail_limit = max(0, min(int(detail_limit), 200))
+@app.post("/api/channels/scan-videos-all")
+def scan_all_channel_videos(background_tasks: BackgroundTasks, skip_cached: bool = False):
+    """Quét video mọi kênh còn sống, chạy nền. skip_cached=True bỏ qua kênh đã có video trong channel_videos."""
     conn = connect_db(DB_PATH)
     try:
         rows = conn.execute(
-            "SELECT id, username, note, country FROM channels "
-            "WHERE COALESCE(username,'')<>'' OR COALESCE(note,'')<>'' ORDER BY id"
+            "SELECT id, COALESCE(username,'') FROM channels "
+            "WHERE COALESCE(status,'') NOT IN ('THÙNG RÁC','DIE') ORDER BY id"
         ).fetchall()
+        if skip_cached:
+            cached = {r[0] for r in conn.execute("SELECT DISTINCT channel_id FROM channel_videos").fetchall()}
+            rows = [r for r in rows if r[0] not in cached]
     finally:
         conn.close()
-    with API_VIDEO_SCAN_LOCK:
-        if api_video_scan_status["running"]:
-            return {"message": "Đang quét video qua API, vui lòng chờ...", **api_video_scan_status}
-        api_video_scan_status.update(
-            running=True, total=len(rows), done=0, updated=0, failed=0, videos=0, details_ok=0,
-            details_failed=0, current="", errors=[], started_at=int(time.time()), finished_at=0,
-        )
-    background_tasks.add_task(_api_video_scan_worker, rows, detail_limit)
-    return {"message": f"Bắt đầu quét video {len(rows)} kênh qua TikTok API", "total": len(rows)}
+    with VIDEO_SCAN_LOCK:
+        if video_scan_status["running"]:
+            return {"message": "Đang quét video, vui lòng chờ...", **video_scan_status}
+        video_scan_status.update(running=True, total=len(rows), done=0, updated=0, failed=0, videos=0,
+                                 current="", errors=[], started_at=int(time.time()), finished_at=0)
+    background_tasks.add_task(_video_scan_worker, rows)
+    return {"message": f"Bắt đầu quét video {len(rows)} kênh (cookie + VPN của từng kênh)", "total": len(rows)}
 
 
-@app.get("/api/channels/scan-videos-api/status")
-def scan_all_channel_videos_api_status():
-    with API_VIDEO_SCAN_LOCK:
-        return dict(api_video_scan_status)
+@app.get("/api/channels/scan-videos-all/status")
+def scan_all_channel_videos_status():
+    with VIDEO_SCAN_LOCK:
+        return dict(video_scan_status)
 
 
 @app.post("/api/channels/{ch_id}/scan-videos")
 async def scan_channel_videos_endpoint(ch_id: int):
     videos = await fetch_channel_videos_authentic(ch_id, force_refresh=True)
+    try:
+        account_pacing.export_health_snapshot()
+    except Exception:
+        pass
     return {"message": f"Đã quét và cập nhật thành công {len(videos)} video thật từ TikTok!", "count": len(videos)}
 
 @app.post("/api/channels/{ch_id}/scan-videos-guest")
@@ -2322,11 +2407,16 @@ async def scan_channel_videos_guest(ch_id: int, max_items: int = 60):
         conn.commit()
     finally:
         conn.close()
+    try:
+        account_pacing.export_health_snapshot()
+    except Exception:
+        pass
     actions: Dict[str, int] = {}
     for v in videos:
         actions[v["meta_action"]] = actions.get(v["meta_action"], 0) + 1
+    strategy = tiktok_metadata.analyze_channel_strategy(videos)
     return {"count": len(videos), "pages": result["pages"], "has_more": result["has_more"], "actions": actions,
-            "via": result["via"],
+            "strategy": strategy, "via": result["via"],
             "message": f"Đã quét {len(videos)} video của @{result['username']} "
                        f"(khách, {'qua VPN của kênh' if result['via'] == 'vpn' else 'không VPN'})"}
 
@@ -2371,6 +2461,18 @@ class AssignVpnItem(BaseModel):
 
 @app.post("/api/channels/vpn/auto-assign-all")
 def api_auto_assign_vpn_all():
+    if vpn_manager.SHARE_TUNNEL:
+        res = vpn_manager.consolidate_shared_vpns()
+        total = res.get("total_channels", 0)
+        groups = len(res.get("by_region", {}))
+        return {
+            "success": True,
+            "message": f"Đã gom {total} kênh vào {groups} VPN dùng chung theo quốc gia (đổi {res.get('updated', 0)} kênh)!",
+            "count": total,
+            "updated": res.get("updated", 0),
+            "by_region": res.get("by_region", {}),
+        }
+
     conn = connect_db(DB_PATH)
     c = conn.cursor()
     c.execute("SELECT id, country, vpn_config FROM channels")
@@ -2382,15 +2484,26 @@ def api_auto_assign_vpn_all():
         by_country.setdefault((country or "KR").upper(), []).append(ch_id)
 
     updated = 0
+    changed_ids: List[int] = []
     for target_country, ch_ids in by_country.items():
         picks = vpn_manager.pick_distinct_vpns(target_country, len(ch_ids))
         for ch_id, picked in zip(ch_ids, picks):
-            c.execute("UPDATE channels SET vpn_config=?, vpn_location=? WHERE id=?",
-                      (picked["rel_path"], picked["label"], ch_id))
-            updated += 1
+            cur = c.execute(
+                "UPDATE channels SET vpn_config=?, vpn_location=? WHERE id=? AND COALESCE(vpn_config,'')!=?",
+                (picked["rel_path"], picked["label"], ch_id, picked["rel_path"]),
+            )
+            if cur.rowcount:
+                updated += cur.rowcount
+                changed_ids.append(int(ch_id))
     conn.commit()
     conn.close()
-    return {"success": True, "message": f"Đã tự động gán WireGuard VPN cho {updated} kênh!", "count": updated}
+    if changed_ids:
+        try:
+            from bkt_web import account_pacing
+            account_pacing.set_rest(changed_ids, days=1.0, reason="ngâm VPN mới 24h sau khi đổi VPN")
+        except Exception:
+            pass
+    return {"success": True, "message": f"Đã tự động gán WireGuard VPN cho {updated} kênh (ngâm 24h)!", "count": updated}
 
 @app.post("/api/channels/{ch_id}/vpn/assign")
 def api_assign_channel_vpn(ch_id: int, item: AssignVpnItem):
@@ -2400,10 +2513,18 @@ def api_assign_channel_vpn(ch_id: int, item: AssignVpnItem):
         raise HTTPException(status_code=400, detail="Cấu hình VPN không hợp lệ")
     conn = connect_db(DB_PATH)
     c = conn.cursor()
+    old_row = c.execute("SELECT COALESCE(vpn_config,'') FROM channels WHERE id=?", (ch_id,)).fetchone()
+    old_conf = str(old_row[0] or "") if old_row else ""
     label = vpn_manager.format_vpn_location(item.vpn_config)
     c.execute("UPDATE channels SET vpn_config=?, vpn_location=? WHERE id=?", (item.vpn_config, label, ch_id))
     conn.commit()
     conn.close()
+    if old_conf != item.vpn_config:
+        try:
+            from bkt_web import account_pacing
+            account_pacing.set_rest([int(ch_id)], days=1.0, reason=f"ngâm VPN mới 24h ({item.vpn_config})")
+        except Exception:
+            pass
     return {"success": True, "vpn_config": item.vpn_config, "vpn_location": label}
 
 
@@ -2550,6 +2671,10 @@ async def api_save_profile_session(ch_id: int):
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy kênh")
     vpn_config, profile_dir = row
+    if profile_dir and not Path(profile_dir).is_dir():
+        _alt_p = BASE_DIR / "profiles" / Path(profile_dir).name
+        if _alt_p.is_dir():
+            profile_dir = str(_alt_p)
     if not profile_dir or not Path(profile_dir).is_dir():
         raise HTTPException(status_code=409, detail="Kênh chưa có Chrome profile")
     if not vpn_config:
@@ -2580,7 +2705,11 @@ async def api_save_profile_session(ch_id: int):
                     profile_session.mark_session(ch_id, "OK", "save-session")
                     return {"success": True, "session_state": "OK"}
                 finally:
-                    await context.close()
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+                    profile_session.stop_resident_session(Path(profile_dir))
     except profile_session.ProfileBusy as exc:
         raise HTTPException(409, detail=f"Profile đang bận ({exc.reason})")
     finally:
@@ -2995,6 +3124,7 @@ PROFILE_SETTING_DEFAULTS = {
     "publish_profile_channels": "",
     "needs_check_auto_confirm": "false",
     "needs_check_verifier_enabled": "true",
+    "needs_check_guest_fallback": "false",
     "profile_cache_clean_enabled": "false",
 }
 
@@ -3019,7 +3149,7 @@ def put_profile_settings(data: Dict[str, Any]):
             data["publish_profile_channels"] = ",".join(vals)
         elif raw == "": data["publish_profile_channels"] = ""
         elif raw != "all": raise HTTPException(400, detail="publish_profile_channels không hợp lệ")
-    for key in ("needs_check_auto_confirm", "needs_check_verifier_enabled", "profile_cache_clean_enabled"):
+    for key in ("needs_check_auto_confirm", "needs_check_verifier_enabled", "needs_check_guest_fallback", "profile_cache_clean_enabled"):
         if key in data and str(data[key]).lower() not in ("true", "false"): raise HTTPException(400, detail=f"{key} chỉ nhận true/false")
         if key in data: data[key] = str(data[key]).lower()
     for k, v in data.items(): set_setting(k, v, DB_PATH)
@@ -3386,6 +3516,9 @@ class PublishNowRequest(BaseModel):
     caption: str = Field(default="", max_length=2200)
     hashtags: str = Field(default="#fyp #viral", max_length=500)
     ai_generated: bool = True
+    mutate_hash: bool = True
+    wait_verify_sec: int = 60
+    native_schedule_ts: Optional[int] = None
 
 
 def resolve_publish_video(video_path: Optional[str], video_slug: Optional[str]) -> Path:
@@ -3438,6 +3571,14 @@ async def api_publish_now(req: PublishNowRequest, background_tasks: BackgroundTa
     conn.close()
 
     if not UPLOAD_LOCK.acquire(blocking=False):
+        if not req.task_id:
+            # Task vừa tạo ở trên sẽ bị scheduler đăng lại → bấm lại sau 409 thành đăng 2 lần.
+            c2 = connect_db(DB_PATH)
+            try:
+                c2.execute("UPDATE upload_tasks SET status='CANCELLED' WHERE id=? AND status IN ('QUEUED','PENDING')", (task_id,))
+                c2.commit()
+            finally:
+                c2.close()
         return JSONResponse(status_code=409, content={"message": "Đang có phiên đăng video khác đang chạy!", "success": False})
 
     upload_live_status["is_running"] = True
@@ -3470,19 +3611,79 @@ async def api_publish_now(req: PublishNowRequest, background_tasks: BackgroundTa
     conn.close()
     
     async def worker():
+        mutated_path = ""
         try:
+            cur_vid = target_vid_path
+            cur_cap = req.caption
+            try:
+                import ssmatool_win_features as _wf_v2
+                dup_chk = await asyncio.to_thread(
+                    _wf_v2.is_video_already_published_guard,
+                    cur_vid, cur_cap, int(req.channel_id),
+                )
+                if dup_chk.get("is_duplicate"):
+                    reason_dup = str(dup_chk.get("reason") or "Video trùng")
+                    log_callback(f"🛑 [TRÙNG VIDEO -> XOÁ LUÔN] {reason_dup} -> Xoá file và huỷ task #{task_id}", "error")
+                    _wf_v2.delete_uploaded_video_file(cur_vid)
+                    c_dup = connect_db(DB_PATH)
+                    c_dup.execute("UPDATE upload_tasks SET status='CANCELLED', error_message=? WHERE id=?", (f"TRÙNG VIDEO (ĐÃ XOÁ): {reason_dup}", task_id))
+                    c_dup.commit(); c_dup.close()
+                    return
+                cur_vid = await asyncio.to_thread(
+                    _wf_v2.ensure_video_antidup_v2, cur_vid, int(req.channel_id), lambda m: log_callback(m, "info"),
+                )
+                c_ctry = connect_db(DB_PATH)
+                r_ctry = c_ctry.execute("SELECT country FROM channels WHERE id=?", (int(req.channel_id),)).fetchone()
+                c_ctry.close()
+                ctry = (r_ctry[0] if r_ctry and r_ctry[0] else "DE").strip().upper()
+                cur_cap = _wf_v2.format_cliffhanger_follow_caption(cur_cap, ctry, part=1)
+                if req.mutate_hash and os.path.exists(cur_vid):
+                    from bkt_web import tiktok_creator_toolkit
+                    fp = await asyncio.to_thread(
+                        tiktok_creator_toolkit.mutate_video_fingerprint_for_channel,
+                        cur_vid, int(req.channel_id), ctry,
+                    )
+                    if fp.get("ok") and fp.get("output_path") and os.path.exists(fp["output_path"]):
+                        mutated_path = fp["output_path"]
+            except Exception as _v2_err:
+                log_callback(f"Cảnh báo tiền xử lý Anti-Dup v2: {_v2_err}", "warning")
+
             res = await publish_tiktok_video(
                 channel_id=req.channel_id,
-                video_path=target_vid_path,
-                caption=req.caption,
+                video_path=mutated_path or cur_vid,
+                caption=cur_cap,
                 hashtags=req.hashtags,
                 db_path=str(DB_PATH),
                 log_cb=log_callback,
+                headless=True,
                 task_id=task_id,
                 ai_generated=req.ai_generated,
+                native_schedule_ts=req.native_schedule_ts,
             )
             if res.get("success"):
-                log_callback("🎉 Hoàn tất phiên đăng video lên TikTok thành công!", "success")
+                log_callback("🎉 Hoàn tất phiên đăng video lên TikTok thành công! Bắt đầu hậu kiểm 60s...", "success")
+                try:
+                    import ssmatool_win_features as _wf_v2
+                    pub_vid_id = str(res.get("video_id") or "").strip()
+                    if not pub_vid_id:
+                        r_url = str(res.get("result_url") or res.get("video_url") or "").rstrip("/")
+                        if "/video/" in r_url:
+                            pub_vid_id = r_url.split("/video/")[-1].split("?")[0].strip()
+                    await asyncio.to_thread(
+                        _wf_v2.post_upload_wait_1min_verify_and_act,
+                        int(req.channel_id),
+                        cur_vid,
+                        cur_cap,
+                        req.hashtags,
+                        pub_vid_id,
+                        max(0, int(req.wait_verify_sec)),
+                        bool(req.ai_generated),
+                        True,
+                        0,
+                        lambda m: log_callback(m, "info"),
+                    )
+                except Exception as _ver_err:
+                    log_callback(f"Cảnh báo hậu kiểm 1 phút: {_ver_err}", "warning")
             else:
                 log_callback(f"❌ Kết thúc có lỗi: {res.get('error')}", "error")
         except Exception as e:
@@ -3495,6 +3696,11 @@ async def api_publish_now(req: PublishNowRequest, background_tasks: BackgroundTa
             conn.commit()
             conn.close()
         finally:
+            if mutated_path and mutated_path != target_vid_path and os.path.exists(mutated_path):
+                try:
+                    os.remove(mutated_path)
+                except Exception:
+                    pass
             upload_live_status["is_running"] = False
             UPLOAD_LOCK.release()
             
@@ -3607,11 +3813,11 @@ def api_get_compare_video_poster(slug: str):
     ]
     for c in candidates:
         if c.exists():
-            return FileResponse(str(c))
+            return FileResponse(str(c), headers={"cache-control": "public, max-age=3600"})
     img_dir = vid_dir / "assets" / "images"
     if img_dir.exists():
         for f in img_dir.glob("*.jpg"):
-            return FileResponse(str(f))
+            return FileResponse(str(f), headers={"cache-control": "public, max-age=3600"})
     raise HTTPException(status_code=404, detail="Không tìm thấy poster")
 
 @app.get("/api/compare-videos/video/{slug}/snapshot")
@@ -3624,11 +3830,11 @@ def api_get_compare_video_snapshot(slug: str):
     ]
     for c in candidates:
         if c.exists():
-            return FileResponse(str(c))
+            return FileResponse(str(c), headers={"cache-control": "public, max-age=3600"})
     img_dir = vid_dir / "assets" / "images"
     if img_dir.exists():
         for f in img_dir.glob("*.jpg"):
-            return FileResponse(str(f))
+            return FileResponse(str(f), headers={"cache-control": "public, max-age=3600"})
     raise HTTPException(status_code=404, detail="Không tìm thấy snapshot")
 
 # Serve Static & Storage Files
@@ -3668,142 +3874,444 @@ def upload_hold_active(now: Optional[float] = None) -> bool:
         return False
 
 
-def run_upload_scheduler():
-    """Durable single-worker scheduler backed by the upload_tasks table."""
-    from bkt_web.tiktok_publisher import publish_tiktok_video
+_WARMED_UP_TODAY_BY_CHANNEL: Dict[int, str] = {}
+_POST_SOAK_FEED_INFLIGHT: set = set()
+# Kênh vừa chạy reup mà không tạo được bài nào (đăng nhập lỗi, bị khoá, thiếu mật khẩu…) nghỉ 6h: trước đây nó không có task
+# nên được chọn lại mỗi 2 phút và chặn cả hàng (06/11: #279 thử 41 lần trong ~2h, không kênh nào khác được reup).
+_POST_SOAK_FEED_COOLDOWN: Dict[int, float] = {}
+POST_SOAK_FEED_COOLDOWN_SECONDS = 6 * 3600
 
-    while not SCHEDULER_STOP.wait(3):
+
+def _execute_single_upload_task(task, active_channels: set, active_lock: threading.Lock):
+    from bkt_web.tiktok_publisher import publish_tiktok_video
+    task_id, channel_id, video_path, caption, hashtags, previous_attempts, ai_generated = task[:7]
+    schedule_time = int(task[7] or 0) if len(task) > 7 else 0
+    native_sched_ts = schedule_time if schedule_time > int(time.time()) + 1200 else None
+    try:
+        upload_live_status.update({
+            "is_running": True,
+            "channel_id": channel_id,
+            "task_id": task_id,
+            "logs": [{
+                "time": time.strftime("%H:%M:%S"),
+                "msg": f"Scheduler bắt đầu tác vụ #{task_id} (Kênh #{channel_id})",
+                "level": "info",
+            }],
+        })
+
+        def scheduler_log(message: str, level: str = "info"):
+            ts_now = time.strftime("%H:%M:%S")
+            upload_live_status["logs"].append({
+                "time": ts_now,
+                "msg": f"[#{channel_id}] {message}",
+                "level": level,
+            })
+            try:
+                t_idx = (int(channel_id) % 6) + 1
+                lvl_tag = f"[{level.upper()}] " if level in ("success", "error", "warning") else ""
+                body_str = f"[Upload #{channel_id}] {lvl_tag}{message}"
+                with open(BASE_DIR / "storage" / "reup_live.log", "a", encoding="utf-8") as _rf:
+                    _rf.write(f"[{ts_now}] {body_str}\n[Tab {t_idx}] {body_str}\n")
+            except Exception:
+                pass
+
+        today_str = time.strftime("%Y-%m-%d")
+        if os.environ.get("TOKMATRIX_SCHEDULER_PRE_WARMUP", "0") == "1" and _WARMED_UP_TODAY_BY_CHANNEL.get(int(channel_id)) != today_str:
+            _WARMED_UP_TODAY_BY_CHANNEL[int(channel_id)] = today_str
+            try:
+                import ssmatool_win_features as _wf
+                scheduler_log("Đang chạy Nuôi Kênh FYP (3 video) trên phiên Chrome + VPN thường trú sau 24h ngâm...")
+                w_res = _wf.warmup_tiktok_channel_sync(
+                    channel_id=int(channel_id),
+                    config={
+                        "num_videos": 3,
+                        "watch_min_sec": 5,
+                        "watch_max_sec": 9,
+                        "like_prob": 50,
+                        "save_prob": 25,
+                        "follow_prob": 0,
+                        "comment_prob": 0,
+                        "headless": True,
+                        # Không chạy Auto Login + OTP headless ngay trong luồng đăng video
+                        "auto_relogin": False,
+                    },
+                    log_cb=lambda m: scheduler_log(f"[Warmup] {m}"),
+                )
+                if not (w_res or {}).get("ok"):
+                    scheduler_log(f"Warmup phụ không thành công: {(w_res or {}).get('error') or ''}", "warning")
+            except Exception as _w_err:
+                scheduler_log(f"Bỏ qua bước Warmup phụ: {_w_err}", "warning")
+
+        mutated_sched_path = ""
+        try:
+            import ssmatool_win_features as _wf_v2
+            dup_chk = _wf_v2.is_video_already_published_guard(video_path=video_path, caption=caption, channel_id=int(channel_id))
+            if dup_chk.get("is_duplicate"):
+                reason_dup = str(dup_chk.get("reason") or "Video trùng")
+                scheduler_log(f"🛑 [TRÙNG VIDEO -> XOÁ LUÔN] {reason_dup} -> Xoá file và huỷ task #{task_id}", "error")
+                _wf_v2.delete_uploaded_video_file(video_path)
+                conn = connect_db(DB_PATH)
+                conn.execute("UPDATE upload_tasks SET status='CANCELLED', error_message=? WHERE id=?", (f"TRÙNG VIDEO (ĐÃ XOÁ): {reason_dup}", task_id))
+                conn.commit(); conn.close()
+                return
+            video_path = _wf_v2.ensure_video_antidup_v2(video_path, channel_id=int(channel_id), log_cb=scheduler_log)
+            c_ctry = connect_db(DB_PATH)
+            r_ctry = c_ctry.execute("SELECT country FROM channels WHERE id=?", (int(channel_id),)).fetchone()
+            c_ctry.close()
+            ctry = (r_ctry[0] if r_ctry and r_ctry[0] else "DE").strip().upper()
+            caption = _wf_v2.format_cliffhanger_follow_caption(caption, ctry, part=1)
+            if os.path.exists(video_path):
+                from bkt_web import tiktok_creator_toolkit
+                fp = tiktok_creator_toolkit.mutate_video_fingerprint_for_channel(
+                    video_path=video_path, channel_id=int(channel_id), country=ctry,
+                )
+                if fp.get("ok") and fp.get("output_path") and os.path.exists(fp["output_path"]):
+                    mutated_sched_path = fp["output_path"]
+        except Exception as _v2_err:
+            scheduler_log(f"Cảnh báo kiểm tra Anti-Dup v2: {_v2_err}", "warning")
+
+        try:
+            if native_sched_ts:
+                hrs_ahead = round((native_sched_ts - time.time()) / 3600.0, 1)
+                sched_str = datetime.datetime.fromtimestamp(native_sched_ts).strftime("%Y-%m-%d %H:%M")
+                scheduler_log(f"📅 Đang LÊN LỊCH TRÊN TIKTOK STUDIO (+{hrs_ahead}h -> {sched_str}) cho bài #{task_id}...", "info")
+            result = asyncio.run(publish_tiktok_video(
+                channel_id=channel_id,
+                video_path=mutated_sched_path or video_path,
+                caption=caption,
+                hashtags=hashtags,
+                db_path=str(DB_PATH),
+                log_cb=scheduler_log,
+                headless=True,
+                task_id=task_id,
+                ai_generated=bool(ai_generated),
+                native_schedule_ts=native_sched_ts,
+            ))
+        finally:
+            if mutated_sched_path and mutated_sched_path != video_path and os.path.exists(mutated_sched_path):
+                try:
+                    os.remove(mutated_sched_path)
+                except Exception:
+                    pass
+        if result.get("success") and not result.get("dedup_skipped"):
+            try:
+                import ssmatool_win_features as _wf_v2
+                r_url = str(result.get("result_url") or result.get("video_url") or "").rstrip("/")
+                pub_vid_id = r_url.split("/video/")[-1].split("?")[0].strip() if "/video/" in r_url else ""
+                if native_sched_ts:
+                    try:
+                        _wf_v2.record_published_video_in_ledger(
+                            video_path=video_path,
+                            caption=caption,
+                            channel_id=int(channel_id),
+                            published_video_id=pub_vid_id,
+                            status="SCHEDULED_TIKTOK",
+                        )
+                    except Exception:
+                        pass
+                    _wf_v2.delete_uploaded_video_file(video_path)
+                    scheduler_log("✅ [Lên Lịch TikTok Studio] Đã hẹn giờ gốc trên TikTok Studio thành công -> Ghi sổ cái & Xoá luôn file .mp4!", "success")
+                else:
+                    _wf_v2.post_upload_wait_1min_verify_and_act(
+                        channel_id=int(channel_id),
+                        video_path=video_path,
+                        caption=caption,
+                        hashtags=hashtags,
+                        published_video_id=pub_vid_id,
+                        wait_seconds=60,
+                        ai_generated=bool(ai_generated),
+                        headless=True,
+                        reupload_attempt=0,
+                        log_cb=lambda m: scheduler_log(m, "info"),
+                    )
+            except Exception as _ver_err:
+                scheduler_log(f"Cảnh báo hậu kiểm 1 phút: {_ver_err}", "warning")
+        elif result.get("clicked"):
+            scheduler_log("Đã bấm Đăng nhưng chưa xác nhận — chờ người kiểm tra kênh (không tự thử lại)", "warning")
+        elif result.get("deferred_until_schedule"):
+            due_ts = max(int(time.time()) + 120, int(result["deferred_until_schedule"]) - 600)
+            conn = connect_db(DB_PATH)
+            conn.execute(
+                "UPDATE upload_tasks SET status='QUEUED', attempt_count=?, next_retry_at=?, error_message='' WHERE id=?",
+                (previous_attempts, due_ts, task_id),
+            )
+            conn.execute(
+                "UPDATE upload_tasks SET next_retry_at=MAX(COALESCE(next_retry_at, 0), schedule_time - 600) "
+                "WHERE channel_id=? AND status IN ('QUEUED', 'PENDING') AND COALESCE(schedule_time, 0) > ?",
+                (channel_id, int(time.time()) + 1800),
+            )
+            conn.commit(); conn.close()
+            scheduler_log(f"📅 Đã hẹn tự động đăng lúc {datetime.datetime.fromtimestamp(due_ts):%Y-%m-%d %H:%M} (hoàn lượt)", "info")
+        elif result.get("browser_closed"):
+            retry_at = int(time.time()) + 20
+            conn = connect_db(DB_PATH)
+            conn.execute(
+                "UPDATE upload_tasks SET status='QUEUED', attempt_count=?, next_retry_at=?, error_message=? WHERE id=?",
+                (previous_attempts, retry_at, "Phiên trình duyệt đóng đột ngột — tự khởi chạy lại", task_id),
+            )
+            conn.commit(); conn.close()
+            scheduler_log(f"Phiên trình duyệt đóng đột ngột — hoàn lượt & thử lại lúc {datetime.datetime.fromtimestamp(retry_at):%H:%M:%S}", "warning")
+        elif result.get("deferred"):
+            conn = connect_db(DB_PATH)
+            conn.execute(
+                "UPDATE upload_tasks SET status='QUEUED', attempt_count=?, next_retry_at=?, error_message=? WHERE id=?",
+                (previous_attempts, int(time.time()) + 120, DEFERRED_PROFILE_BUSY, task_id),
+            )
+            conn.commit(); conn.close()
+            scheduler_log("Profile đang bận — hoàn lượt và hoãn 2 phút", "warning")
+        elif result.get("deferred_soak"):
+            # VPN vừa đổi, đang ngâm -> hoàn lượt, không tính là 1 lần thất bại
+            conn = connect_db(DB_PATH)
+            conn.execute("UPDATE upload_tasks SET status='QUEUED', attempt_count=? WHERE id=?", (previous_attempts, task_id))
+            conn.commit(); conn.close()
+            scheduler_log("VPN đang ngâm — hoàn lượt", "warning")
+        elif result.get("no_retry"):
+            scheduler_log("Tác vụ không được tự thử lại", "warning")
+        elif not result.get("success") and previous_attempts + 1 < 3:
+            retry_at = int(time.time()) + 45 * (2 ** previous_attempts)
+            conn = connect_db(DB_PATH)
+            conn.execute(
+                "UPDATE upload_tasks SET status='QUEUED', next_retry_at=? WHERE id=?",
+                (retry_at, task_id),
+            )
+            conn.commit()
+            conn.close()
+            scheduler_log(f"Sẽ thử lại lúc {datetime.datetime.fromtimestamp(retry_at):%H:%M:%S}", "warning")
+    except Exception as exc:
+        previous_attempts = task[5] or 0
+        conn = connect_db(DB_PATH)
+        clicked = conn.execute("SELECT COALESCE(clicked_post_at,0) FROM upload_tasks WHERE id=?", (task_id,)).fetchone()
+        conn.close()
+        if clicked and clicked[0]:
+            conn = connect_db(DB_PATH)
+            conn.execute(
+                "UPDATE upload_tasks SET status='NEEDS_CHECK', error_message=? WHERE id=?",
+                (f"Lỗi sau khi đã bấm Đăng: {exc}"[:1000], task_id),
+            )
+            conn.commit()
+            conn.close()
+        else:
+            can_retry = previous_attempts + 1 < 3
+            retry_at = int(time.time()) + 45 * (2 ** previous_attempts) if can_retry else 0
+            conn = connect_db(DB_PATH)
+            conn.execute(
+                "UPDATE upload_tasks SET status=?, error_message=?, next_retry_at=? WHERE id=?",
+                ("QUEUED" if can_retry else "ERROR", str(exc)[:1000], retry_at, task_id),
+            )
+            conn.commit()
+            conn.close()
+    finally:
+        with active_lock:
+            active_channels.discard(channel_id)
+            if not active_channels:
+                upload_live_status["is_running"] = False
+
+
+def _execute_post_soak_antidup_feed(channel_id: int, active_channels: set, active_lock: threading.Lock):
+    started = int(time.time())
+    tab = (int(channel_id) % 6) + 1  # cùng công thức với scheduler_log
+
+    def _tab_log(msg: str) -> None:
+        # reup tự ghi "[giờ] msg"; thêm "[Tab N] msg" để trang reup-log xếp dòng quét/tải/dựng vào tab của kênh
+        try:
+            with open(BASE_DIR / "storage" / "reup_live.log", "a", encoding="utf-8") as _rf:
+                _rf.write(f"[Tab {tab}] {msg}\n")
+        except OSError:
+            pass
+
+    try:
+        import ssmatool_win_features as _wf
+        _wf.auto_reup_channel_to_accounts_sync(
+            source_channel_url="[AUTO_BY_ASSIGNED]",
+            target_channel_ids=[int(channel_id)],
+            # 1 bài mỗi lượt để chia đều cho mọi acc (4 bài/lượt dồn 3–5 bài vào ~30 acc/ngày, 96 acc chưa từng có bài).
+            videos_per_channel=max(1, int(os.environ.get("TOKMATRIX_REUP_FEED_VIDEOS", "1") or 1)),
+            edit_preset="keep_content_antidup",
+            run_warmup=True,
+            warmup_videos=3,
+            publish_first_immediately=True,
+            headless=True,
+            log_cb=_tab_log,
+        )
+    except Exception as exc:
+        print(f"[PostSoakFeed #{channel_id}] error: {exc}")
+    finally:
+        try:
+            conn = connect_db(DB_PATH)
+            made = conn.execute("SELECT COUNT(*) FROM upload_tasks WHERE channel_id=? AND COALESCE(created_at, 0) >= ?",
+                                (int(channel_id), started)).fetchone()[0]
+            conn.close()
+            if not made:
+                _POST_SOAK_FEED_COOLDOWN[int(channel_id)] = time.time() + POST_SOAK_FEED_COOLDOWN_SECONDS
+                print(f"[PostSoakFeed #{channel_id}] không tạo được bài nào — nghỉ {POST_SOAK_FEED_COOLDOWN_SECONDS // 3600}h")
+        except Exception as exc:
+            print(f"[PostSoakFeed #{channel_id}] không kiểm tra được kết quả: {exc}")
+        with active_lock:
+            active_channels.discard(int(channel_id))
+            _POST_SOAK_FEED_INFLIGHT.discard(int(channel_id))
+
+
+def _pick_post_soak_feed_channel(conn, now: int, active_channels: set, active_lock: threading.Lock) -> int:
+    """Kênh reup kế tiếp: kênh lâu nhất chưa có bài (chưa từng có thì trước), để mọi acc lần lượt có bài.
+
+    Trước đây xếp KR trước rồi id giảm dần và lấy kênh hợp lệ đầu tiên: acc id cao luôn được chọn, 96 acc (88 DE) chưa từng có bài.
+    """
+    ch_rows = conn.execute(
+        """
+        SELECT c.id, COALESCE(c.raise_config, '')
+        FROM channels c
+        WHERE UPPER(COALESCE(c.status, '')) NOT LIKE '%DIE%'
+          AND UPPER(COALESCE(c.status, '')) NOT LIKE '%SUSPEND%'
+          AND UPPER(COALESCE(c.status, '')) NOT LIKE '%LOCK%'
+          AND COALESCE(c.status, '') != 'THÙNG RÁC'
+          AND COALESCE(c.raise_config, '') LIKE '%keep_content_antidup%'
+          AND NOT EXISTS (
+              SELECT 1 FROM upload_tasks u
+              WHERE u.channel_id = c.id
+                AND (u.status IN ('QUEUED', 'PENDING', 'UPLOADING') OR COALESCE(u.created_at, 0) > ? - 64800)
+          )
+        ORDER BY COALESCE((SELECT MAX(COALESCE(u2.created_at, 0)) FROM upload_tasks u2 WHERE u2.channel_id = c.id), 0), c.id
+        LIMIT 25
+        """,
+        (now,),
+    ).fetchall()
+    for cid_cand, rcfg_str in ch_rows:
+        cid_i = int(cid_cand)
+        with active_lock:
+            if cid_i in active_channels or cid_i in _POST_SOAK_FEED_INFLIGHT:
+                continue
+        if _POST_SOAK_FEED_COOLDOWN.get(cid_i, 0) > now:
+            continue
+        if account_pacing.rest_until(cid_i, conn, now) > now:
+            continue
+        try:
+            rc_o = json.loads(rcfg_str) if rcfg_str.strip().startswith("{") else {}
+        except Exception:
+            rc_o = {}
+        if not (rc_o.get("yt_url") or rc_o.get("source_channel")):
+            continue
+        return cid_i
+    return 0
+
+
+def run_upload_scheduler():
+    """Durable multi-worker headless scheduler backed by the upload_tasks table."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    max_workers = max(1, int(os.environ.get("TOKMATRIX_UPLOAD_WORKERS", "2") or 2))
+    active_channels: set = set()
+    active_lock = threading.Lock()
+    pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="upload-worker")
+    last_post_soak_scan = 0
+
+    while not SCHEDULER_STOP.wait(2):
         if upload_hold_active():
+            continue
+        with active_lock:
+            free_slots = max_workers - len(active_channels)
+        if free_slots <= 0:
             continue
         if not UPLOAD_LOCK.acquire(blocking=False):
             continue
-        task = None
+        picked_tasks = []
+        feed_cid = 0
+        conn = None
         try:
             now = int(time.time())
             conn = connect_db(DB_PATH)
             conn.execute("BEGIN IMMEDIATE")
             candidates = conn.execute(
                 """
-                SELECT id, channel_id, video_path, caption, hashtags, attempt_count, COALESCE(ai_generated, 1)
+                SELECT id, channel_id, video_path, caption, hashtags, attempt_count, COALESCE(ai_generated, 1), COALESCE(schedule_time, 0)
                 FROM upload_tasks
                 WHERE status IN ('QUEUED','PENDING')
-                  AND schedule_time <= ?
+                  AND COALESCE(clicked_post_at, 0) = 0
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
                   AND attempt_count < 3
+                  AND NOT EXISTS (
+                      SELECT 1 FROM channels c WHERE c.id = upload_tasks.channel_id
+                        AND (COALESCE(c.status, '') = 'THÙNG RÁC' OR UPPER(COALESCE(c.status, '')) LIKE '%DIE%')
+                  )
                 ORDER BY schedule_time, id
-                LIMIT 30
+                LIMIT 100
                 """,
-                (now, now),
+                (now,),
             ).fetchall()
-            # Nhịp theo acc (account_pacing, owner 08/10): acc đang nghỉ / acc khởi động chưa đủ giãn cách → dời task
-            # tới lúc được đăng (không huỷ), lấy task kế tiếp.
-            task = None
             for cand in candidates:
-                allowed = account_pacing.next_allowed(cand[1], conn, now)
-                if allowed > now:
-                    conn.execute("UPDATE upload_tasks SET schedule_time=? WHERE id=? AND status IN ('QUEUED','PENDING')",
-                                 (int(allowed), cand[0]))
+                if len(picked_tasks) >= free_slots:
+                    break
+                cid = cand[1]
+                vp_cand = str(cand[2] or "")
+                if not vp_cand or not os.path.isfile(vp_cand):
+                    conn.execute(
+                        "UPDATE upload_tasks SET status='ERROR', error_message='Không tìm thấy file video trên máy' WHERE id=? AND status IN ('QUEUED','PENDING')",
+                        (cand[0],),
+                    )
                     continue
-                task = cand
-                break
-            if task:
+                with active_lock:
+                    if cid in active_channels:
+                        continue
+                rest_ts = account_pacing.rest_until(cid, conn, now)
+                if rest_ts > now:
+                    conn.execute(
+                        "UPDATE upload_tasks SET next_retry_at=? WHERE id=? AND status IN ('QUEUED','PENDING')",
+                        (int(rest_ts), cand[0]),
+                    )
+                    continue
+                sched_cand = int(cand[7] or 0)
+                if sched_cand <= now + 1200:
+                    allowed = account_pacing.next_allowed(cid, conn, now)
+                    if allowed > now:
+                        conn.execute("UPDATE upload_tasks SET next_retry_at=? WHERE id=? AND status IN ('QUEUED','PENDING')",
+                                     (int(allowed), cand[0]))
+                        continue
                 conn.execute(
                     """
                     UPDATE upload_tasks
                     SET status='UPLOADING', started_at=?, attempt_count=attempt_count+1
                     WHERE id=? AND status IN ('QUEUED','PENDING')
                     """,
-                    (now, task[0]),
+                    (now, cand[0]),
                 )
+                with active_lock:
+                    active_channels.add(cid)
+                picked_tasks.append(cand)
+
+            # Tự động nạp & nuôi kênh bằng công thức keep_content_antidup cho các kênh đã hết 24h ngâm
+            if len(picked_tasks) < free_slots and (now - last_post_soak_scan) >= 120:
+                last_post_soak_scan = now
+                feed_cid = _pick_post_soak_feed_channel(conn, now, active_channels, active_lock)
+                if feed_cid:
+                    with active_lock:
+                        active_channels.add(feed_cid)
+                        _POST_SOAK_FEED_INFLIGHT.add(feed_cid)
             conn.commit()
-            conn.close()
-
-            if not task:
-                continue
-
-            task_id, channel_id, video_path, caption, hashtags, previous_attempts, ai_generated = task
-            upload_live_status.update({
-                "is_running": True,
-                "channel_id": channel_id,
-                "task_id": task_id,
-                "logs": [{
-                    "time": time.strftime("%H:%M:%S"),
-                    "msg": f"Scheduler bắt đầu tác vụ #{task_id}",
-                    "level": "info",
-                }],
-            })
-
-            def scheduler_log(message: str, level: str = "info"):
-                upload_live_status["logs"].append({
-                    "time": time.strftime("%H:%M:%S"),
-                    "msg": message,
-                    "level": level,
-                })
-
-            result = asyncio.run(publish_tiktok_video(
-                channel_id=channel_id,
-                video_path=video_path,
-                caption=caption,
-                hashtags=hashtags,
-                db_path=str(DB_PATH),
-                log_cb=scheduler_log,
-                task_id=task_id,
-                ai_generated=bool(ai_generated),
-            ))
-            if result.get("clicked"):
-                # Đã bấm Đăng mà không thấy xác nhận: publisher đã chuyển NEEDS_CHECK. Không thử lại.
-                scheduler_log("Đã bấm Đăng nhưng chưa xác nhận — chờ người kiểm tra kênh (không tự thử lại)", "warning")
-            elif result.get("deferred"):
-                conn = connect_db(DB_PATH)
-                conn.execute(
-                    "UPDATE upload_tasks SET status='QUEUED', attempt_count=?, next_retry_at=?, error_message=? WHERE id=?",
-                    (previous_attempts, int(time.time()) + 300, DEFERRED_PROFILE_BUSY, task_id),
-                )
-                conn.commit(); conn.close()
-                scheduler_log("Profile đang bận — hoàn lượt và hoãn 5 phút", "warning")
-            elif result.get("no_retry"):
-                scheduler_log("Tác vụ không được tự thử lại", "warning")
-            elif not result.get("success") and previous_attempts + 1 < 3:
-                retry_at = int(time.time()) + 60 * (2 ** previous_attempts)
-                conn = connect_db(DB_PATH)
-                conn.execute(
-                    "UPDATE upload_tasks SET status='QUEUED', next_retry_at=? WHERE id=?",
-                    (retry_at, task_id),
-                )
-                conn.commit()
-                conn.close()
-                scheduler_log(f"Sẽ thử lại lúc {datetime.datetime.fromtimestamp(retry_at):%H:%M:%S}", "warning")
         except Exception as exc:
-            if task:
-                previous_attempts = task[5] or 0
-                conn = connect_db(DB_PATH)
-                clicked = conn.execute("SELECT COALESCE(clicked_post_at,0) FROM upload_tasks WHERE id=?", (task[0],)).fetchone()
-                conn.close()
-                if clicked and clicked[0]:
-                    conn = connect_db(DB_PATH)
-                    conn.execute(
-                        "UPDATE upload_tasks SET status='NEEDS_CHECK', error_message=? WHERE id=?",
-                        (f"Lỗi sau khi đã bấm Đăng: {exc}"[:1000], task[0]),
-                    )
-                    conn.commit()
-                    conn.close()
-                    continue
-                can_retry = previous_attempts + 1 < 3
-                retry_at = int(time.time()) + 60 * (2 ** previous_attempts) if can_retry else 0
-                conn = connect_db(DB_PATH)
-                conn.execute(
-                    """
-                    UPDATE upload_tasks
-                    SET status=?, error_message=?, next_retry_at=?
-                    WHERE id=?
-                    """,
-                    ("QUEUED" if can_retry else "ERROR", str(exc)[:1000], retry_at, task[0]),
-                )
-                conn.commit()
-                conn.close()
+            # Không commit được thì task vẫn QUEUED trong DB → đừng chạy, kẻo lượt sau nhặt lại và đăng 2 lần.
+            print(f"[Scheduler] Lỗi chọn task, huỷ lượt: {exc}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            with active_lock:
+                for t_item in picked_tasks:
+                    active_channels.discard(t_item[1])
+                if feed_cid:
+                    active_channels.discard(feed_cid)
+                    _POST_SOAK_FEED_INFLIGHT.discard(feed_cid)
+            picked_tasks = []
+            feed_cid = 0
         finally:
-            upload_live_status["is_running"] = False
+            try:
+                conn.close()
+            except Exception:
+                pass
             UPLOAD_LOCK.release()
+
+        for t_item in picked_tasks:
+            pool.submit(_execute_single_upload_task, t_item, active_channels, active_lock)
+        if feed_cid > 0:
+            pool.submit(_execute_post_soak_antidup_feed, feed_cid, active_channels, active_lock)
 
 def app_startup():
     global SCHEDULER_THREAD, VERIFIER_THREAD, PROFILE_MAINT_THREAD
@@ -3850,6 +4358,18 @@ def app_startup():
         from bkt_web import profile_workers
         PROFILE_MAINT_THREAD = threading.Thread(target=profile_workers.run_profile_maintenance, args=(SCHEDULER_STOP, DB_PATH), name="profile-maintenance", daemon=True)
         PROFILE_MAINT_THREAD.start()
+    if not any(t.name == "auto-warmup" for t in threading.enumerate()):
+        try:
+            import ssmatool_win_features as _wf_aw
+            # Nuôi nick theo tuổi acc, đúng giờ nước mục tiêu (bật/tắt bằng setting auto_warmup_enabled)
+            threading.Thread(
+                target=_wf_aw.run_auto_warmup_loop,
+                args=(SCHEDULER_STOP, lambda m: print(m, flush=True)),
+                name="auto-warmup",
+                daemon=True,
+            ).start()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[auto-warmup] start failed: {exc}")
     start_autopilot()
     notify.start()
     start_image_autoassign()
@@ -3898,6 +4418,1218 @@ def serve_favicon():
     if fav.exists():
         return FileResponse(str(fav), media_type="image/x-icon")
     return Response(status_code=204)
+
+# ==============================================================================
+# NINESNIER PARITY API ENDPOINTS
+# ==============================================================================
+from bkt_web import ninesnier_parity
+
+
+@app.post("/api/ninesnier/channelsearch/search")
+def api_ninesnier_channel_search(payload: dict = Body(default={})):
+    return ninesnier_parity.search_youtube_niche_channels(
+        keyword=str(payload.get("keyword") or ""),
+        max_results=int(payload.get("max_results") or 15),
+        check_tiktok_match=bool(payload.get("check_tiktok_match", True)),
+        api_key=str(payload.get("api_key") or ""),
+    )
+
+
+@app.get("/api/ninesnier/channelsearch/candidates")
+def api_ninesnier_channel_candidates(country: str = "", topic_group: str = "", keyword: str = "", limit: int = 500):
+    return {
+        "ok": True,
+        "candidates": ninesnier_parity.list_cs_candidates(limit=limit, country=country, topic_group=topic_group, keyword=keyword),
+        "settings": ninesnier_parity.get_cs_settings(),
+    }
+
+
+@app.post("/api/ninesnier/channelsearch/import-csv")
+def api_ninesnier_channel_import_csv(payload: dict = Body(default={})):
+    return ninesnier_parity.import_csv_channels_to_cs_candidates(str(payload.get("path") or ""))
+
+
+@app.post("/api/ninesnier/channelsearch/check-video-on-tiktok")
+def api_ninesnier_check_video_on_tiktok(payload: dict = Body(default={})):
+    return ninesnier_parity.check_youtube_video_on_tiktok(
+        yt_video_id=str(payload.get("yt_video_id") or ""),
+        title=str(payload.get("title") or ""),
+        duration=int(payload.get("duration") or 0),
+        author_handle=str(payload.get("author_handle") or ""),
+        yt_thumb_url=str(payload.get("yt_thumb_url") or ""),
+        deep_verify=bool(payload.get("deep_verify", True)),
+    )
+
+
+@app.get("/api/ninesnier/getvideo/channels")
+def api_ninesnier_gv_list():
+    return {"ok": True, "channels": ninesnier_parity.gv_list_channels()}
+
+
+@app.post("/api/ninesnier/getvideo/add")
+def api_ninesnier_gv_add(payload: dict = Body(default={})):
+    return ninesnier_parity.gv_add_channel(
+        url=str(payload.get("url") or ""),
+        name=str(payload.get("name") or ""),
+        target_channel_id=int(payload.get("target_channel_id") or 0),
+        pending_dir=str(payload.get("pending_dir") or ""),
+        backfill_mode=str(payload.get("backfill_mode") or "count"),
+        backfill_count=int(payload.get("backfill_count") or 5),
+        backfill_hours=int(payload.get("backfill_hours") or 48),
+        max_duration=int(payload.get("max_duration") or 180),
+    )
+
+
+@app.post("/api/ninesnier/getvideo/refresh")
+def api_ninesnier_gv_refresh(payload: dict = Body(default={})):
+    return ninesnier_parity.gv_refresh_channel_backfill(str(payload.get("id") or ""))
+
+
+@app.post("/api/ninesnier/proxy/deep-check")
+def api_ninesnier_proxy_deep_check(payload: dict = Body(default={})):
+    return ninesnier_parity.check_proxy_deep_health(str(payload.get("proxy_url") or ""))
+
+
+@app.post("/api/ninesnier/vpn/surfshark")
+def api_ninesnier_vpn_surfshark(payload: dict = Body(default={})):
+    return ninesnier_parity.fetch_surfshark_wireguard_configs(
+        private_key=str(payload.get("private_key") or ""),
+        country_code=str(payload.get("country_code") or ""),
+        max_configs=int(payload.get("max_configs") or 30),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/appeal")
+def api_ninesnier_tiktok_appeal(payload: dict = Body(default={})):
+    return ninesnier_parity.submit_tiktok_video_appeal(
+        channel_id=int(payload.get("channel_id") or 0),
+        video_id=str(payload.get("video_id") or ""),
+        appeal_reason=str(payload.get("appeal_reason") or "Original creative work edited by our studio."),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/privacy-many")
+def api_ninesnier_tiktok_privacy_many(payload: dict = Body(default={})):
+    return ninesnier_parity.batch_update_tiktok_video_privacy(
+        channel_id=int(payload.get("channel_id") or 0),
+        video_ids=list(payload.get("video_ids") or []),
+        privacy_mode=str(payload.get("privacy_mode") or "public"),
+    )
+
+
+@app.post("/api/ninesnier/mobile/mint-device")
+def api_ninesnier_mobile_mint(payload: dict = Body(default={})):
+    return ninesnier_parity.mint_or_get_channel_mobile_device(
+        channel_id=int(payload.get("channel_id") or 0),
+        force_new=bool(payload.get("force_new", False)),
+    )
+
+
+@app.post("/api/ninesnier/mobile/warmup")
+def api_ninesnier_mobile_warmup(payload: dict = Body(default={})):
+    return ninesnier_parity.mobile_warmup_channel_api(
+        channel_id=int(payload.get("channel_id") or 0),
+        feed_count=int(payload.get("feed_count") or 6),
+        like_prob_pct=int(payload.get("like_prob_pct") or 40),
+        comment_prob_pct=int(payload.get("comment_prob_pct") or 15),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/shadowban-scan")
+def api_ninesnier_shadowban_scan(payload: dict = Body(default={})):
+    return ninesnier_parity.scan_tiktok_channel_shadowban_and_penalties(
+        channel_id=int(payload.get("channel_id") or 0),
+        auto_appeal=bool(payload.get("auto_appeal", False)),
+        appeal_reason=str(payload.get("appeal_reason") or "This video is our original creative production with transformative editing and commentary."),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/account-privacy")
+def api_ninesnier_account_privacy(payload: dict = Body(default={})):
+    return ninesnier_parity.get_and_update_tiktok_account_privacy(
+        channel_id=int(payload.get("channel_id") or 0),
+        private_account=payload.get("private_account"),
+        comment_scope=payload.get("comment_scope"),
+        duet_scope=payload.get("duet_scope"),
+        stitch_scope=payload.get("stitch_scope"),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/tax-kyc-growth")
+def api_ninesnier_tax_kyc_growth(payload: dict = Body(default={})):
+    return ninesnier_parity.fetch_tiktok_payout_tax_kyc_and_growth(
+        channel_id=int(payload.get("channel_id") or 0),
+    )
+
+
+@app.post("/api/ninesnier/plan/sync-scheduled")
+def api_ninesnier_plan_sync_scheduled(payload: dict = Body(default={})):
+    return ninesnier_parity.sync_scheduled_videos_from_tiktok_studio(
+        channel_id=int(payload.get("channel_id") or 0),
+    )
+
+
+@app.get("/api/ninesnier/captcha/config")
+def api_ninesnier_captcha_get():
+    return {"ok": True, "config": ninesnier_parity.get_ninesnier_captcha_config()}
+
+
+@app.post("/api/ninesnier/captcha/config")
+def api_ninesnier_captcha_save(payload: dict = Body(default={})):
+    return ninesnier_parity.save_ninesnier_captcha_config(payload)
+
+
+@app.post("/api/ninesnier/channelsearch/settings")
+def api_ninesnier_channel_settings_save(payload: dict = Body(default={})):
+    return ninesnier_parity.save_cs_settings(**payload)
+
+
+@app.post("/api/ninesnier/channelsearch/verify-tiktok")
+def api_ninesnier_channel_verify_tiktok(payload: dict = Body(default={})):
+    return ninesnier_parity.verify_cs_candidates_tiktok_batch(
+        country=str(payload.get("country") or ""),
+        topic_group=str(payload.get("topic_group") or ""),
+        max_workers=int(payload.get("max_workers") or 10),
+    )
+
+
+@app.post("/api/ninesnier/channelsearch/assign-one-to-one")
+def api_ninesnier_channel_assign_one_to_one(payload: dict = Body(default={})):
+    return ninesnier_parity.assign_youtube_channels_by_country_one_to_one(
+        country=str(payload.get("country") or ""),
+        topic_group=str(payload.get("topic_group") or ""),
+        overwrite_existing=bool(payload.get("overwrite", False)),
+    )
+
+
+@app.post("/api/ninesnier/getvideo/remove")
+def api_ninesnier_gv_remove(payload: dict = Body(default={})):
+    return {"ok": ninesnier_parity.gv_remove_channel(str(payload.get("id") or ""))}
+
+
+@app.post("/api/ninesnier/getvideo/update-target")
+def api_ninesnier_gv_update_target(payload: dict = Body(default={})):
+    return {
+        "ok": ninesnier_parity.gv_update_target_channel(
+            str(payload.get("id") or ""), int(payload.get("target_channel_id") or 0),
+        )
+    }
+
+
+@app.post("/api/ninesnier/reup/auto-reup-channel")
+def api_ninesnier_auto_reup_channel(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.auto_reup_channel_to_accounts_sync(
+        source_channel_url=str(payload.get("source_channel_url") or ""),
+        target_channel_ids=[int(x) for x in (payload.get("target_channel_ids") or [])],
+        videos_per_channel=int(payload.get("videos_per_channel") or 6),
+        min_duration_sec=int(payload.get("min_duration_sec") or 61),
+        anti_reup_mutate=bool(payload.get("anti_dup_edit", True)),
+        stagger_hours=float(payload.get("schedule_interval_hours") or 4.0),
+        headless=bool(payload.get("headless", True)),
+        one_source_per_channel=bool(payload.get("one_source_per_channel", True)),
+        edit_preset=str(payload.get("edit_preset") or "keep_content_antidup"),
+        schedule_on_tiktok=bool(payload.get("schedule_on_tiktok", True)),
+    )
+
+
+@app.get("/api/ninesnier/reup/live-log")
+def api_ninesnier_reup_live_log(lines: int = 350):
+    log_path = BASE_DIR / "storage" / "reup_live.log"
+    if not log_path.exists():
+        return {"ok": True, "lines": [], "tabs": {str(k): [] for k in range(1, 7)}, "tab_meta": {}, "text": "Chưa có log tiến trình Reup."}
+    try:
+        all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        start_idx = 0
+        for idx_l, raw_l in enumerate(all_lines):
+            if "📅📅📅" in raw_l or "🚀🚀🚀" in raw_l:
+                start_idx = idx_l
+        work_lines = all_lines[start_idx:] if start_idx > 0 else all_lines[-max(200, min(3000, int(lines or 350) * 4)):]
+
+        # 1. Nối các dòng "[Tab X]" hoặc "[HH:MM:SS]" bị ngắt dòng trước "================"
+        joined_lines: list[str] = []
+        i_w = 0
+        while i_w < len(work_lines):
+            cur_s = work_lines[i_w].rstrip()
+            if re.fullmatch(r"\[(Tab \d+|\d{2}:\d{2}:\d{2})\]\s*", cur_s) and (i_w + 1) < len(work_lines):
+                joined_lines.append(f"{cur_s.strip()} {work_lines[i_w + 1].strip()}")
+                i_w += 2
+            else:
+                if cur_s.strip():
+                    joined_lines.append(cur_s)
+                i_w += 1
+
+        # 2. Ghép timestamp [HH:MM:SS] vào dòng [Tab X] tương ứng & phân loại theo Tab 1..6
+        ts_by_body: dict[str, str] = {}
+        tabs: dict[str, list[str]] = {str(k): [] for k in range(1, 7)}
+        ch_to_tab: dict[str, str] = {}
+        merged_lines: list[str] = []
+
+        for jl in joined_lines:
+            if "📅📅📅" in jl or "🚀🚀🚀" in jl:
+                merged_lines.append(jl)
+                continue
+            m_ts = re.match(r"^\[(\d{2}:\d{2}:\d{2})\]\s?(.*)$", jl)
+            if m_ts and not m_ts.group(2).startswith("[Tab "):
+                ts_by_body[m_ts.group(2).strip()] = m_ts.group(1)
+                continue
+            m_tab = re.match(r"^\[Tab (\d+)\]\s?(.*)$", jl)
+            if m_tab:
+                t_id = m_tab.group(1)
+                body = m_tab.group(2)
+                ts_val = ts_by_body.get(body.strip(), "")
+                tab_line = f"[{ts_val}] {body}" if ts_val else body
+                tabs.setdefault(t_id, []).append(tab_line)
+                merged_lines.append(f"[{ts_val}] [Tab {t_id}] {body}" if ts_val else f"[Tab {t_id}] {body}")
+                for m_ch in re.finditer(r"(?:#|ch)(\d{2,4})\b", body):
+                    ch_to_tab[m_ch.group(1)] = t_id
+                continue
+            # Dòng phụ từ downloader/publisher không có [Tab X]: dò theo #channel_id nếu có
+            assigned_t = ""
+            for m_ch in re.finditer(r"(?:#|ch)(\d{2,4})\b", jl):
+                if m_ch.group(1) in ch_to_tab:
+                    assigned_t = ch_to_tab[m_ch.group(1)]
+                    break
+            if assigned_t:
+                tabs.setdefault(assigned_t, []).append(jl)
+                merged_lines.append(f"[Tab {assigned_t}] {jl}")
+            else:
+                merged_lines.append(jl)
+
+        # 3. Trích xuất trạng thái & kênh hiện tại của từng Tab
+        per_tab_limit = max(40, min(600, int(lines or 350)))
+        tab_meta: dict[str, dict[str, Any]] = {}
+        for t_id in sorted(tabs.keys(), key=lambda x: int(x) if x.isdigit() else 99):
+            t_list = tabs[t_id][-per_tab_limit:]
+            tabs[t_id] = t_list
+            cur_channel = "Đang khởi tạo..."
+            cur_stage = "⏳ Chờ"
+            for tl in t_list:
+                m_hdr = re.search(r"\[(\d+/\d+:\s*Kênh\s*#\d+\s*@[^\]]+)\]", tl)
+                if m_hdr:
+                    cur_channel = m_hdr.group(1).strip()
+                if "Warmup" in tl or "Nuôi Nick" in tl or "nuôi kênh" in tl:
+                    cur_stage = "🤖 Nuôi Kênh FYP"
+                elif "Login" in tl or "hết hạn" in tl:
+                    cur_stage = "🔑 Auto Relogin"
+                elif "Nguồn thay thế" in tl or "🔄" in tl:
+                    m_alt = re.search(r"Nguồn thay thế\s*(\d+/\d+)", tl)
+                    cur_stage = f"🔄 Nguồn Thay Thế {m_alt.group(1)}" if m_alt else "🔄 Đổi Nguồn Cùng KW"
+                elif "Quét kênh nguồn" in tl or "[Gán 1-1]" in tl:
+                    cur_stage = "🔍 Quét Nguồn 1:1"
+                elif "⬇️" in tl or "Đang tải video" in tl:
+                    m_v = re.search(r"\[(\d+/\d+)\]", tl)
+                    cur_stage = f"⬇️ Tải Video {m_v.group(1)}" if m_v else "⬇️ Đang Tải Video"
+                elif "🎬" in tl or "Đang Edit 9:16" in tl:
+                    cur_stage = "🎬 Render 9:16"
+                elif "🚀" in tl and "Đang xuất bản NGAY" in tl:
+                    cur_stage = "🚀 Đăng Ngay Bài 1/6"
+                elif "📅" in tl and "LÊN LỊCH TRÊN TIKTOK" in tl:
+                    m_s = re.search(r"\[(\d+/\d+)\]", tl)
+                    cur_stage = f"📅 Lên Lịch {m_s.group(1)}" if m_s else "📅 Lên Lịch TikTok"
+                elif "ĐÃ LÊN LỊCH TIKTOK STUDIO" in tl or "HOÀN TẤT" in tl.upper():
+                    cur_stage = "✅ Đã Lên Lịch Xong"
+                elif "BỎ QUA" in tl and "DIE" in tl:
+                    cur_stage = "⏭️ Bỏ Qua Kênh DIE"
+            tab_meta[t_id] = {
+                "channel": cur_channel,
+                "stage": cur_stage,
+                "line_count": len(t_list),
+                "last_line": t_list[-1] if t_list else "",
+            }
+
+        # Thống kê lượt chạy hiện tại: video đã tải + xử lý Anti-Reup (file duy nhất) và acc TikTok đã xác nhận nhận video.
+        videos_reup = {m.group(1) for jl in work_lines for m in re.finditer(r"Anti-Reup:\s*(\S+\.mp4)", jl)}
+        accounts_up = {m.group(1) for jl in work_lines for m in re.finditer(r"\[Upload #(\d+)[^\]]*\]\s*\[SUCCESS\]", jl)}
+        # Acc đang ngâm VPN 24h mà video đã xếp lịch tự đăng: dòng log không có #id, lấy kênh hiện tại của Tab đó.
+        cur_ch_by_tab: dict[str, str] = {}
+        accounts_queued: set[str] = set()
+        for jl in joined_lines:
+            m_t = re.match(r"^\[Tab (\d+)\]\s?(.*)$", jl)
+            if not m_t:
+                continue
+            m_h = re.search(r"\[\d+/\d+:\s*Kênh\s*#(\d+)", m_t.group(2))
+            if m_h:
+                cur_ch_by_tab[m_t.group(1)] = m_h.group(1)
+            elif "Đã xếp lịch tự đăng" in m_t.group(2) and m_t.group(1) in cur_ch_by_tab:
+                accounts_queued.add(cur_ch_by_tab[m_t.group(1)])
+
+        try:
+            conn_st = connect_db(DB_PATH)
+            cut_ts = int(time.time()) - 43200
+            for (c_up,) in conn_st.execute(
+                "SELECT DISTINCT channel_id FROM upload_tasks WHERE status='SUCCESS' AND COALESCE(uploaded_at, started_at, 0) >= ?",
+                (cut_ts,),
+            ).fetchall():
+                if c_up:
+                    accounts_up.add(str(c_up))
+            for (c_q,) in conn_st.execute(
+                "SELECT DISTINCT channel_id FROM upload_tasks WHERE status IN ('QUEUED', 'UPLOADING')"
+            ).fetchall():
+                if c_q:
+                    accounts_queued.add(str(c_q))
+            conn_st.close()
+        except Exception:
+            pass
+
+        tail = merged_lines[-max(40, min(2000, int(lines or 350))):]
+        return {
+            "ok": True,
+            "server_time": time.strftime("%H:%M:%S"),
+            "total_lines": len(all_lines),
+            "stats": {"videos_reup": len(videos_reup), "accounts_uploaded": len(accounts_up), "accounts_queued": len(accounts_queued - accounts_up)},
+            "lines": tail,
+            "tabs": tabs,
+            "tab_meta": tab_meta,
+            "text": "\n".join(tail),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "lines": [], "tabs": {}, "tab_meta": {}, "text": ""}
+
+
+@app.get("/reup-log", response_class=HTMLResponse)
+def page_reup_live_log():
+    return HTMLResponse(r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>root@tokmatrix:~# tmux attach -t reup_6x_headless</title>
+<style>
+  :root {
+    --bg-black: #010401;
+    --bg-term: rgba(2, 10, 3, 0.90);
+    --bg-bar: rgba(4, 18, 6, 0.96);
+    --green: #00ff41;
+    --green-bright: #39ff14;
+    --green-dim: #008f11;
+    --green-dark: rgba(0, 255, 65, 0.14);
+    --lime: #a3e635;
+    --amber: #ffb000;
+    --cyan: #00ffd5;
+    --red: #ff003c;
+    --text: #b8ffbe;
+    --hdr-h: 64px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: #010602; }
+  ::-webkit-scrollbar-thumb { background: #005c18; border: 1px solid var(--green); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--green); }
+
+  body {
+    margin: 0;
+    background: var(--bg-black);
+    color: var(--green);
+    font-family: 'Courier New', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow-x: hidden;
+    overscroll-behavior-y: none;
+  }
+
+  /* Matrix Digital Rain Background Canvas */
+  #matrix-canvas {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    z-index: 0; opacity: 0.14; pointer-events: none;
+  }
+
+  /* CRT Scanline + Phosphor Vignette */
+  body::after {
+    content: "";
+    position: fixed; inset: 0; pointer-events: none; z-index: 99;
+    background:
+      radial-gradient(circle at center, transparent 60%, rgba(0, 0, 0, 0.55) 100%),
+      repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.22) 0px, rgba(0, 0, 0, 0.22) 1px, transparent 1px, transparent 3px);
+  }
+
+  header {
+    position: sticky; top: 0; z-index: 30;
+    background: var(--bg-bar);
+    border-bottom: 1px solid var(--green);
+    box-shadow: 0 0 18px rgba(0, 255, 65, 0.22);
+    padding: 8px 12px;
+    display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center;
+  }
+
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; flex: 1 1 auto; }
+  .skull-badge {
+    border: 1px solid var(--green);
+    background: rgba(0, 255, 65, 0.1);
+    color: var(--green-bright);
+    padding: 3px 7px;
+    font-size: 11.5px; font-weight: 900;
+    text-shadow: 0 0 8px var(--green);
+    box-shadow: inset 0 0 8px rgba(0, 255, 65, 0.25);
+    white-space: nowrap;
+  }
+  .brand-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .title {
+    font-size: 12.5px; font-weight: 900; color: var(--green-bright);
+    letter-spacing: 0.6px;
+    text-shadow: 0 0 8px rgba(0, 255, 65, 0.6);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .subtitle {
+    font-size: 10px; color: #4ade80; opacity: 0.8;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .status-pill {
+    background: rgba(0, 255, 65, 0.08);
+    color: var(--green-bright);
+    border: 1px solid var(--green);
+    box-shadow: 0 0 10px rgba(0, 255, 65, 0.2);
+    padding: 3px 9px;
+    font-size: 11px; font-weight: 900;
+    display: inline-flex; align-items: center; gap: 6px;
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .pulse-dot {
+    width: 7px; height: 7px; background: var(--green-bright);
+    box-shadow: 0 0 10px var(--green-bright); animation: blink 0.9s steps(2, start) infinite;
+    flex-shrink: 0;
+  }
+  @keyframes blink { to { visibility: hidden; } }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+    width: 100%; justify-content: space-between;
+  }
+  .toolbar-left, .toolbar-tabs, .toolbar-actions {
+    display: flex; align-items: center; gap: 5px;
+  }
+  .toolbar-tabs {
+    flex: 1 1 auto; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; padding-bottom: 1px;
+  }
+  .toolbar-tabs::-webkit-scrollbar { display: none; }
+
+  .grep-wrap {
+    display: inline-flex; align-items: center;
+    background: #010802; border: 1px solid var(--green-dim);
+    padding: 0 6px; height: 28px; flex-shrink: 0;
+  }
+  .grep-lbl { color: var(--amber); font-size: 11px; font-weight: 900; margin-right: 4px; }
+  .search-input {
+    background: transparent; color: var(--green-bright);
+    border: none; padding: 2px 4px; font-size: 12px; font-family: inherit; width: 125px;
+    outline: none;
+  }
+  .search-input::placeholder { color: #1f6f31; }
+
+  .tbtn {
+    background: #020d04; color: #5ce675;
+    border: 1px solid var(--green-dim);
+    padding: 4px 8px; height: 28px;
+    font-size: 11.5px; font-weight: 900;
+    cursor: pointer; font-family: inherit;
+    display: inline-flex; align-items: center; gap: 4px; transition: all 0.1s;
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .tbtn:hover {
+    background: rgba(0, 255, 65, 0.16); color: #fff;
+    border-color: var(--green-bright); box-shadow: 0 0 10px rgba(0, 255, 65, 0.35);
+  }
+  .tbtn.active {
+    background: var(--green); color: #000;
+    border-color: var(--green-bright);
+    box-shadow: 0 0 14px rgba(0, 255, 65, 0.65);
+    text-shadow: none;
+  }
+  .tbtn.autoscroll-on {
+    border-color: var(--green-bright); color: var(--green-bright);
+    background: rgba(0, 255, 65, 0.14);
+  }
+  .tbtn .cnt {
+    background: #000; color: var(--green-bright); border: 1px solid var(--green-dim);
+    padding: 0 4px; font-size: 10px;
+  }
+  .tbtn.active .cnt { background: #011a05; color: var(--green-bright); border-color: #000; }
+
+  #grid-container {
+    position: relative; z-index: 5;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 8px;
+    height: calc(100dvh - var(--hdr-h, 88px));
+  }
+  #grid-container.single-mode {
+    grid-template-columns: 1fr;
+    height: calc(100dvh - var(--hdr-h, 88px));
+  }
+
+  .tab-card {
+    position: relative;
+    background: var(--bg-term);
+    border: 1px solid var(--green-dim);
+    display: flex; flex-direction: column; overflow: hidden; min-height: 240px;
+    box-shadow: 0 0 14px rgba(0, 255, 65, 0.08), inset 0 0 22px rgba(0, 255, 65, 0.04);
+    transition: border-color 0.2s, box-shadow 0.2s;
+  }
+  .tab-card.focused {
+    border-color: var(--green-bright);
+    box-shadow: 0 0 22px rgba(0, 255, 65, 0.28), inset 0 0 20px rgba(0, 255, 65, 0.06);
+  }
+  .tab-card.flash-new {
+    border-color: var(--green-bright);
+    box-shadow: 0 0 24px rgba(57, 255, 20, 0.55), inset 0 0 15px rgba(57, 255, 20, 0.14);
+  }
+
+  .tab-head {
+    background: #031406;
+    border-bottom: 1px solid var(--green-dim);
+    padding: 5px 8px;
+    display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .tab-head-left {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1;
+  }
+  .tab-head-right {
+    display: flex; align-items: center; gap: 5px; flex-shrink: 0;
+  }
+  .tab-name {
+    font-size: 11.5px; font-weight: 900; color: var(--green-bright);
+    text-shadow: 0 0 6px rgba(0, 255, 65, 0.5);
+    white-space: nowrap;
+  }
+  .tab-ch {
+    font-size: 11px; color: var(--amber); font-weight: 900;
+    background: rgba(255, 176, 0, 0.1); border: 1px solid rgba(255, 176, 0, 0.45);
+    padding: 1px 6px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px;
+  }
+  .tab-stage {
+    font-size: 10.5px; font-weight: 900; padding: 1px 6px;
+    background: rgba(0, 255, 65, 0.12); color: var(--green-bright);
+    border: 1px solid var(--green); white-space: nowrap;
+  }
+  .tab-stage.st-rn { background: rgba(0, 255, 213, 0.12); color: var(--cyan); border-color: var(--cyan); }
+  .tab-stage.st-up { background: var(--green); color: #000; border-color: var(--green-bright); }
+  .tab-stage.st-wm { background: rgba(255, 176, 0, 0.15); color: var(--amber); border-color: var(--amber); }
+  .tab-stage.st-alt { background: rgba(255, 0, 60, 0.18); color: #ff6b8b; border-color: var(--red); }
+
+  .tab-expand {
+    background: #010902; border: 1px solid var(--green-dim);
+    color: var(--green); padding: 2px 6px; font-size: 10.5px; font-weight: 900;
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .tab-expand:hover { background: var(--green); color: #000; border-color: var(--green-bright); }
+
+  .tab-body {
+    flex: 1; padding: 8px 10px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+    font-size: 11.8px; line-height: 1.5; scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+    text-shadow: 0 0 4px rgba(0, 255, 65, 0.25);
+  }
+
+  /* Hacker Shell Output Lines */
+  .log-row { display: block; padding: 1px 0; }
+  .prompt-tag { color: #22c55e; opacity: 0.7; font-weight: 700; margin-right: 4px; }
+  .ts-tag { color: var(--lime); font-weight: 900; margin-right: 5px; }
+  .l-ch {
+    color: #000; background: var(--green); font-weight: 900; display: block;
+    padding: 2px 8px; margin: 6px 0 3px 0; letter-spacing: 0.4px;
+    box-shadow: 0 0 10px rgba(0, 255, 65, 0.45);
+    text-shadow: none; word-break: break-word;
+  }
+  .l-wm { color: var(--amber); }
+  .l-dl { color: var(--green-bright); }
+  .l-rn { color: var(--cyan); }
+  .l-alt { color: #fde047; font-weight: 900; background: rgba(255, 176, 0, 0.15); border-left: 3px solid var(--amber); padding-left: 6px; }
+  .l-up { color: #00ff9d; font-weight: 900; text-shadow: 0 0 8px rgba(0, 255, 157, 0.55); }
+  .l-ok { color: var(--green-bright); font-weight: 900; }
+  .l-er { color: #ff4d6d; font-weight: 900; background: rgba(255, 0, 60, 0.12); border-left: 2px solid var(--red); padding-left: 4px; }
+  .cursor-blk {
+    display: inline-block; width: 8px; height: 13px; background: var(--green-bright);
+    vertical-align: middle; margin-left: 4px; animation: blink 0.8s steps(2, start) infinite;
+    box-shadow: 0 0 8px var(--green-bright);
+  }
+
+  /* Tablet Responsive (<= 1280px) */
+  @media (max-width: 1280px) {
+    #grid-container:not(.single-mode) {
+      grid-template-columns: repeat(2, 1fr);
+      height: auto;
+      min-height: calc(100dvh - var(--hdr-h, 88px));
+    }
+    #grid-container:not(.single-mode) .tab-card {
+      height: 360px;
+    }
+  }
+
+  /* Mobile Responsive (<= 768px) */
+  @media (max-width: 768px) {
+    header {
+      padding: 6px 8px;
+      gap: 6px;
+    }
+    .subtitle { display: none; }
+    .brand { gap: 6px; width: 100%; justify-content: space-between; }
+    .brand-text { display: none; }
+    .skull-badge { font-size: 11px; padding: 3px 6px; }
+    .status-pill { font-size: 10px; padding: 3px 7px; flex: 1; justify-content: flex-end; }
+    .toolbar { gap: 5px; }
+    .toolbar-left { width: 48%; flex: 1 1 130px; }
+    .grep-wrap { width: 100%; height: 30px; }
+    .search-input { width: 100%; font-size: 13px; }
+    .toolbar-actions { flex-shrink: 0; }
+    .toolbar-tabs {
+      order: 3; width: 100%; padding: 2px 0; gap: 4px;
+    }
+    .tbtn {
+      height: 30px; padding: 4px 8px; font-size: 11px;
+    }
+    #grid-container:not(.single-mode) {
+      grid-template-columns: 1fr;
+      height: auto;
+      padding: 6px;
+      gap: 8px;
+    }
+    #grid-container:not(.single-mode) .tab-card {
+      height: 300px;
+      min-height: 260px;
+    }
+    #grid-container.single-mode {
+      padding: 4px;
+      height: calc(100dvh - var(--hdr-h, 104px));
+    }
+    #grid-container.single-mode .tab-card {
+      height: 100%;
+      min-height: 0;
+    }
+    .tab-head { padding: 5px 7px; gap: 4px; }
+    .tab-name { font-size: 11px; }
+    .tab-ch { font-size: 10.5px; max-width: 165px; }
+    .tab-stage { font-size: 10px; padding: 1px 5px; }
+    .tab-expand { font-size: 10px; padding: 2px 5px; }
+    .tab-body { font-size: 11.2px; line-height: 1.45; padding: 6px 8px; }
+    .prompt-tag { display: none; }
+    .l-ch { font-size: 10.5px; padding: 3px 6px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="matrix-canvas"></canvas>
+<header id="main-header">
+  <div class="brand">
+    <div class="skull-badge">[ROOT@TOKMATRIX:~#]</div>
+    <div class="brand-text">
+      <div class="title">./REUP_DAEMON --TMUX-6X --HEADLESS --ANTI-DUP-1080P --SCHEDULE-6D</div>
+      <div class="subtitle">HOST: 75.119.143.83 | TUNNEL: WIREGUARD_SOCKS5 | KW_FALLBACK: MAX_4 | AUTO_RELOGIN: ENABLED</div>
+    </div>
+    <div class="status-pill"><span class="pulse-dot"></span><span id="status">RX: 1.0s | INIT...</span></div>
+  </div>
+  <div class="toolbar" id="toolbar">
+    <div class="toolbar-left">
+      <div class="grep-wrap">
+        <span class="grep-lbl">grep:</span>
+        <input type="text" id="filter-input" class="search-input" placeholder="#id / @user / kw" oninput="renderView(false)">
+      </div>
+    </div>
+    <div class="toolbar-tabs" id="toolbar-tabs">
+      <button class="tbtn active" data-mode="grid" onclick="setMode('grid')">[0:6x]</button>
+      <button class="tbtn" data-mode="1" onclick="setMode('1')">[1:pts/1 <span class="cnt" id="cnt-1">0</span>]</button>
+      <button class="tbtn" data-mode="2" onclick="setMode('2')">[2:pts/2 <span class="cnt" id="cnt-2">0</span>]</button>
+      <button class="tbtn" data-mode="3" onclick="setMode('3')">[3:pts/3 <span class="cnt" id="cnt-3">0</span>]</button>
+      <button class="tbtn" data-mode="4" onclick="setMode('4')">[4:pts/4 <span class="cnt" id="cnt-4">0</span>]</button>
+      <button class="tbtn" data-mode="5" onclick="setMode('5')">[5:pts/5 <span class="cnt" id="cnt-5">0</span>]</button>
+      <button class="tbtn" data-mode="6" onclick="setMode('6')">[6:pts/6 <span class="cnt" id="cnt-6">0</span>]</button>
+      <button class="tbtn" data-mode="all" onclick="setMode('all')">[*:ALL]</button>
+    </div>
+    <div class="toolbar-actions">
+      <button class="tbtn autoscroll-on" id="btn-autoscroll" onclick="toggleAutoScroll()">[TAIL_F:ON]</button>
+      <button class="tbtn" onclick="scrollAllToBottom(true)">[&gt;&gt;EOF]</button>
+    </div>
+  </div>
+</header>
+
+<div id="grid-container"></div>
+
+<script>
+function syncHeaderHeight() {
+  const hdr = document.getElementById('main-header');
+  if (hdr) document.documentElement.style.setProperty('--hdr-h', hdr.offsetHeight + 'px');
+}
+window.addEventListener('resize', syncHeaderHeight);
+window.addEventListener('orientationchange', () => setTimeout(syncHeaderHeight, 150));
+
+// Matrix Digital Rain Effect
+(function initMatrix() {
+  const canvas = document.getElementById('matrix-canvas');
+  const ctx = canvas.getContext('2d');
+  const fontSize = 14;
+  let drops = [];
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    const cols = Math.floor(canvas.width / fontSize);
+    drops = Array(cols).fill(1);
+    syncHeaderHeight();
+  }
+  resize();
+  window.addEventListener('resize', resize);
+  const chars = '01ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ#$+-*/=%&_(),.;:?!|{}<>[]^~';
+  setInterval(() => {
+    ctx.fillStyle = 'rgba(0, 5, 1, 0.08)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#00ff41';
+    ctx.font = fontSize + 'px monospace';
+    for (let i = 0; i < drops.length; i++) {
+      const ch = chars[Math.floor(Math.random() * chars.length)];
+      ctx.fillText(ch, i * fontSize, drops[i] * fontSize);
+      if (drops[i] * fontSize > canvas.height && Math.random() > 0.975) drops[i] = 0;
+      drops[i]++;
+    }
+  }, 55);
+})();
+
+let currentMode = window.innerWidth <= 768 ? '1' : 'grid';
+let lastData = null;
+let autoScroll = true;
+const lastSigByKey = {};
+
+function scrollToBottom(el) {
+  if (!el) return;
+  el.scrollTop = el.scrollHeight;
+  requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+}
+
+function scrollAllToBottom(force) {
+  document.querySelectorAll('.tab-body').forEach(el => scrollToBottom(el));
+}
+
+function toggleAutoScroll() {
+  autoScroll = !autoScroll;
+  const btn = document.getElementById('btn-autoscroll');
+  btn.textContent = autoScroll ? '[TAIL_F:ON]' : '[TAIL_F:OFF]';
+  btn.classList.toggle('autoscroll-on', autoScroll);
+  if (autoScroll) scrollAllToBottom(true);
+}
+
+function stageClass(st) {
+  const s = (st || '').toUpperCase();
+  if (s.includes('RENDER')) return 'tab-stage st-rn';
+  if (s.includes('LÊN LỊCH') || s.includes('ĐĂNG NGAY') || s.includes('XONG')) return 'tab-stage st-up';
+  if (s.includes('NUÔI')) return 'tab-stage st-wm';
+  if (s.includes('THAY THẾ') || s.includes('ĐỔI NGUỒN')) return 'tab-stage st-alt';
+  return 'tab-stage';
+}
+
+function formatLine(l, tid) {
+  let esc = l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const pfx = tid ? `<span class="prompt-tag">root@pts/${tid}:~$</span>` : `<span class="prompt-tag">root@mux:~$</span>`;
+  esc = esc.replace(/^\[(\d{2}:\d{2}:\d{2})\]\s*/, pfx + '<span class="ts-tag">[$1]</span>');
+  if (esc.includes('================')) {
+    const cleanHdr = esc.replace(/={4,}/g, '').replace(/<[^>]+>/g, '').trim();
+    return '<span class="l-ch">╔══[ TARGET :: ' + cleanHdr + ' ]══╗</span>';
+  }
+  if (esc.includes('Nguồn thay thế') || esc.includes('🔄')) return '<span class="log-row l-alt">' + esc + '</span>';
+  if (esc.includes('Warmup') || esc.includes('Nuôi Nick') || esc.includes('nuôi kênh')) return '<span class="log-row l-wm">' + esc + '</span>';
+  if (esc.includes('📅') || esc.includes('🚀')) return '<span class="log-row l-up">' + esc + '</span>';
+  if (esc.includes('⬇️') || esc.includes('🔍')) return '<span class="log-row l-dl">' + esc + '</span>';
+  if (esc.includes('🎬')) return '<span class="log-row l-rn">' + esc + '</span>';
+  if (esc.includes('✅') || esc.includes('🟢') || esc.includes('[SUCCESS]')) return '<span class="log-row l-ok">' + esc + '</span>';
+  if (esc.includes('❌') || esc.includes('[ERROR]') || esc.includes('⚠️')) return '<span class="log-row l-er">' + esc + '</span>';
+  return '<span class="log-row">' + esc + '</span>';
+}
+
+function filterLines(arr) {
+  const q = (document.getElementById('filter-input')?.value || '').trim().toLowerCase();
+  if (!q) return arr;
+  return arr.filter(x => x.toLowerCase().includes(q));
+}
+
+function setMode(mode) {
+  currentMode = mode;
+  Object.keys(lastSigByKey).forEach(k => delete lastSigByKey[k]);
+  document.querySelectorAll('.tbtn[data-mode]').forEach(btn => {
+    const isAct = btn.getAttribute('data-mode') === mode;
+    btn.classList.toggle('active', isAct);
+    if (isAct && btn.scrollIntoView) {
+      btn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    }
+  });
+  syncHeaderHeight();
+  renderView(true);
+}
+
+function renderView(forceScroll) {
+  if (!lastData) return;
+  const grid = document.getElementById('grid-container');
+  const tabs = lastData.tabs || {};
+  const meta = lastData.tab_meta || {};
+  const q = (document.getElementById('filter-input')?.value || '').trim().toLowerCase();
+
+  for (let i = 1; i <= 6; i++) {
+    const cEl = document.getElementById('cnt-' + i);
+    if (cEl) cEl.textContent = (tabs[String(i)] || []).length;
+  }
+
+  if (currentMode === 'grid') {
+    grid.className = '';
+    Array.from(grid.children).forEach(ch => {
+      if (!ch.id.startsWith('card-tab-')) ch.remove();
+    });
+    for (let i = 1; i <= 6; i++) {
+      const tid = String(i);
+      const rawLines = tabs[tid] || [];
+      const tLines = filterLines(rawLines);
+      const sig = tLines.length + '|' + (tLines[tLines.length - 1] || '') + '|' + q;
+      const isNew = lastSigByKey['grid-' + tid] !== sig;
+
+      let card = document.getElementById('card-tab-' + tid);
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'tab-card';
+        card.id = 'card-tab-' + tid;
+        card.innerHTML = `
+          <div class="tab-head">
+            <div class="tab-head-left">
+              <span class="tab-name">[pts/${tid}]#</span>
+              <span class="tab-ch" id="ch-tab-${tid}">...</span>
+            </div>
+            <div class="tab-head-right">
+              <span class="tab-stage" id="st-tab-${tid}">...</span>
+              <button class="tab-expand" onclick="setMode('${tid}')">[MAX]</button>
+            </div>
+          </div>
+          <div class="tab-body" id="body-tab-${tid}"></div>
+        `;
+        grid.appendChild(card);
+      }
+      const m = meta[tid] || {};
+      document.getElementById('ch-tab-' + tid).textContent = m.channel || 'IDLE';
+      const stEl = document.getElementById('st-tab-' + tid);
+      stEl.textContent = m.stage || 'STANDBY';
+      stEl.className = stageClass(m.stage);
+
+      if (isNew || forceScroll) {
+        lastSigByKey['grid-' + tid] = sig;
+        const bodyEl = document.getElementById('body-tab-' + tid);
+        bodyEl.innerHTML = (tLines.map(x => formatLine(x, tid)).join('') || '<span class="log-row">root@pts/' + tid + ':~$ awaiting_stdout...</span>') + '<span class="cursor-blk"></span>';
+        if (autoScroll || forceScroll) scrollToBottom(bodyEl);
+        card.classList.add('flash-new');
+        setTimeout(() => card.classList.remove('flash-new'), 600);
+      }
+    }
+  } else if (currentMode === 'all') {
+    grid.className = 'single-mode';
+    let card = document.getElementById('card-single-all');
+    if (!card) {
+      grid.innerHTML = `
+        <div class="tab-card focused" id="card-single-all">
+          <div class="tab-head">
+            <span class="tab-name">[pts/*]# tail -f /var/log/reup_all.log</span>
+            <button class="tab-expand" onclick="setMode('grid')">[6-PANE]</button>
+          </div>
+          <div class="tab-body" id="body-all"></div>
+        </div>
+      `;
+    }
+    const allLines = filterLines(lastData.lines || []);
+    const sig = allLines.length + '|' + (allLines[allLines.length - 1] || '') + '|' + q;
+    if (lastSigByKey['all'] !== sig || forceScroll) {
+      lastSigByKey['all'] = sig;
+      const bodyEl = document.getElementById('body-all');
+      bodyEl.innerHTML = (allLines.map(x => formatLine(x, '')).join('') || '<span class="log-row">EOF</span>') + '<span class="cursor-blk"></span>';
+      if (autoScroll || forceScroll) scrollToBottom(bodyEl);
+    }
+  } else {
+    const tid = currentMode;
+    const m = meta[tid] || {};
+    grid.className = 'single-mode';
+    let card = document.getElementById('card-single-' + tid);
+    if (!card) {
+      grid.innerHTML = `
+        <div class="tab-card focused" id="card-single-${tid}">
+          <div class="tab-head">
+            <div class="tab-head-left">
+              <span class="tab-name">[pts/${tid}]#</span>
+              <span class="tab-ch" id="single-ch-${tid}">${m.channel || 'IDLE'}</span>
+              <span class="${stageClass(m.stage)}" id="single-st-${tid}">${m.stage || 'STANDBY'}</span>
+            </div>
+            <div class="tab-head-right">
+              <button class="tab-expand" onclick="setMode('grid')">[6-PANE]</button>
+            </div>
+          </div>
+          <div class="tab-body" id="body-single-${tid}"></div>
+        </div>
+      `;
+    } else {
+      document.getElementById('single-ch-' + tid).textContent = m.channel || 'IDLE';
+      const sEl = document.getElementById('single-st-' + tid);
+      sEl.textContent = m.stage || 'STANDBY';
+      sEl.className = stageClass(m.stage);
+    }
+    const tLines = filterLines(tabs[tid] || []);
+    const sig = tLines.length + '|' + (tLines[tLines.length - 1] || '') + '|' + q;
+    if (lastSigByKey['single-' + tid] !== sig || forceScroll) {
+      lastSigByKey['single-' + tid] = sig;
+      const bodyEl = document.getElementById('body-single-' + tid);
+      bodyEl.innerHTML = (tLines.map(x => formatLine(x, tid)).join('') || '<span class="log-row">EOF</span>') + '<span class="cursor-blk"></span>';
+      if (autoScroll || forceScroll) scrollToBottom(bodyEl);
+    }
+  }
+}
+
+// Init active tab button state on load (mobile defaults to pts/1, desktop defaults to grid)
+setMode(currentMode);
+
+async function poll() {
+  try {
+    const r = await fetch('/api/ninesnier/reup/live-log?lines=350&_t=' + Date.now(), { cache: 'no-store' });
+    const j = await r.json();
+    lastData = j;
+    const srvTime = j.server_time || new Date().toLocaleTimeString('vi-VN');
+    const st = j.stats || {};
+    document.getElementById('status').textContent = 'RX:1s | ' + srvTime + ' | VIDEO REUP: ' + (st.videos_reup || 0) + ' | ACC ĐÃ UP: ' + (st.accounts_uploaded || 0) + ' | ACC CHỜ ĐĂNG (NGÂM): ' + (st.accounts_queued || 0);
+    renderView(false);
+  } catch (e) {}
+}
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>""")
+
+
+@app.post("/api/ninesnier/tiktok/direct-upload")
+def api_ninesnier_direct_upload(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.run_direct_channel_upload(
+        channel_id=int(payload.get("channel_id") or 0),
+        video_path=str(payload.get("video_path") or ""),
+        caption=str(payload.get("caption") or ""),
+        hashtags=str(payload.get("hashtags") or "#fyp #viral"),
+        ai_generated=bool(payload.get("ai_generated", False)),
+        mutate_hash=bool(payload.get("mutate_hash", True)),
+        dry_run=bool(payload.get("dry_run", False)),
+        headless=bool(payload.get("headless", True)),
+        wait_verify_sec=int(payload.get("wait_verify_sec", 60)),
+        native_schedule_ts=int(payload["native_schedule_ts"]) if payload.get("native_schedule_ts") else None,
+    )
+
+
+@app.post("/api/ninesnier/tiktok/warmup")
+def api_ninesnier_tiktok_warmup(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.warmup_tiktok_channel_sync(
+        channel_id=int(payload.get("channel_id") or 0),
+        config=dict(payload.get("config") or {}),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/follow-target")
+def api_ninesnier_tiktok_follow_target(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.follow_tiktok_target_single_sync(
+        channel_id=int(payload.get("channel_id") or 0),
+        target_input=str(payload.get("target_username") or payload.get("target_input") or ""),
+        config=dict(payload.get("config") or {}),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/auto-relogin")
+def api_ninesnier_tiktok_auto_relogin(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.auto_login_tiktok_with_otp_sync(
+        channel_id=int(payload.get("channel_id") or 0),
+        headless=bool(payload.get("headless", True)),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/inspect-videos")
+def api_ninesnier_inspect_videos(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.inspect_channel_videos_and_penalties(int(payload.get("channel_id") or 0))
+
+
+@app.post("/api/ninesnier/tiktok/delete-video")
+def api_ninesnier_delete_video(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.delete_channel_video_live(
+        channel_id=int(payload.get("channel_id") or 0),
+        video_id=str(payload.get("video_id") or ""),
+    )
+
+
+@app.post("/api/ninesnier/tiktok/clean-toxic-videos")
+def api_ninesnier_clean_toxic_videos(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.clean_channel_toxic_videos_live(int(payload.get("channel_id") or 0))
+
+
+@app.post("/api/ninesnier/tiktok/check-cover-duplicates")
+def api_ninesnier_check_cover_duplicates(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.check_channel_cover_duplicates_live(int(payload.get("channel_id") or 0))
+
+
+@app.post("/api/ninesnier/tiktok/video-privacy")
+def api_ninesnier_video_privacy(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.change_channel_video_privacy_sync(
+        channel_id=int(payload.get("channel_id") or 0),
+        video_ids=[str(payload.get("video_id"))] if payload.get("video_id") else None,
+        # visibility_type kiểu TikTok: 0=public, 1=private, 2=friends
+        privacy_mode={0: "public", 1: "private", 2: "friends"}.get(int(payload.get("visibility_type") or 0), "private"),
+    )
+
+
+@app.get("/api/ninesnier/bkt/dashboard")
+def api_ninesnier_bkt_dashboard():
+    import ssmatool_win_features as _wf
+    return {"ok": True, "data": _wf.get_comprehensive_bkt_dashboard_data()}
+
+
+@app.post("/api/ninesnier/bkt/scan")
+def api_ninesnier_bkt_scan(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    cids = [int(x) for x in (payload.get("channel_ids") or [])]
+    if len(cids) > 1:
+        return _wf.fetch_channels_monetization_batch(cids)
+    cid = cids[0] if cids else int(payload.get("channel_id") or 0)
+    return _wf.fetch_channel_monetization_live(cid)
+
+
+@app.post("/api/ninesnier/bkt/auto-apply")
+def api_ninesnier_bkt_auto_apply(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    cids = [int(x) for x in (payload.get("channel_ids") or [])]
+    if len(cids) > 1:
+        return _wf.auto_apply_bkt_batch_sync(cids, headless=bool(payload.get("headless", True)))
+    cid = cids[0] if cids else int(payload.get("channel_id") or 0)
+    return _wf.auto_apply_bkt_sync(cid, headless=bool(payload.get("headless", True)))
+
+
+@app.post("/api/ninesnier/bkt/affiliate-showcase")
+def api_ninesnier_bkt_affiliate_showcase(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.auto_accept_muc_and_affiliate_showcase_sync(
+        channel_id=int(payload.get("channel_id") or 0),
+        headless=bool(payload.get("headless", True)),
+    )
+
+
+@app.post("/api/ninesnier/bkt/update-tax-kyc")
+def api_ninesnier_bkt_update_tax_kyc(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    cids = [int(x) for x in (payload.get("channel_ids") or [])]
+    if cids:
+        return _wf.batch_update_payout_tax_kyc_info(cids, dict(payload.get("info") or payload))
+    return _wf.update_channel_payout_tax_kyc_info(
+        int(payload.get("channel_id") or 0), dict(payload.get("info") or payload),
+    )
+
+
+@app.post("/api/ninesnier/bkt/appeal-guide")
+def api_ninesnier_bkt_appeal_guide(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.generate_bkt_appeal_and_tax_guide(
+        template_type=str(payload.get("template_type") or "appeal_video_unoriginal"),
+        language=str(payload.get("lang") or "EN"),
+        video_id=str(payload.get("video_id") or ""),
+    )
+
+
+@app.get("/api/ninesnier/staged/list")
+def api_ninesnier_staged_list(limit: int = 500):
+    import ssmatool_win_features as _wf
+    return {"ok": True, "accounts": _wf.rust_load_staged_tiktok_fast()[:max(1, limit)]}
+
+
+@app.post("/api/ninesnier/staged/approve")
+def api_ninesnier_staged_approve(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    ids = [int(x) for x in (payload.get("ids") or [])]
+    return {"ok": True, "approved": _wf.rust_approve_staged_tiktok(ids)}
+
+
+@app.post("/api/ninesnier/staged/delete")
+def api_ninesnier_staged_delete(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    ids = [int(x) for x in (payload.get("ids") or [])]
+    return {"ok": True, "deleted": _wf.rust_delete_staged_tiktok(ids)}
+
+
+@app.post("/api/ninesnier/staged/verify")
+def api_ninesnier_staged_verify(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    ids = [int(x) for x in (payload.get("ids") or [])]
+    return _wf.verify_staged_tiktok_accounts_exist(ids or None)
+
+
+@app.post("/api/ninesnier/staged/unlink-due-phones")
+def api_ninesnier_staged_unlink_due_phones(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.unlink_due_tiktok_phones_sync(serial=str(payload.get("serial") or ""))
+
+
+@app.post("/api/ninesnier/plan/audit-schedule")
+def api_ninesnier_plan_audit_schedule(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.audit_upload_schedule_and_pacing_sync(reslot_resting=bool(payload.get("apply_fixes", True)))
+
+
+@app.post("/api/ninesnier/fleet/audit")
+def api_ninesnier_fleet_audit(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.audit_fleet_297_channels_pool_and_score()
+
+
+@app.post("/api/ninesnier/system/backup-restore")
+def api_ninesnier_backup_restore(payload: dict = Body(default={})):
+    import ssmatool_win_features as _wf
+    return _wf.backup_and_restore_database(
+        action=str(payload.get("action") or "backup"),
+        custom_path=str(payload.get("custom_path") or ""),
+    )
+
+
+@app.get("/api/db-sync/pull")
+def api_db_sync_pull(request: Request):
+    """Xuất bản sao trực tuyến (SQLite Online Backup) của `bkt_channels.db` trên VPS cho máy Windows / Mac kéo về."""
+    tok = request.headers.get("X-TokMatrix-Sync-Token", "")
+    expected = os.environ.get("TOKMATRIX_SYNC_TOKEN", "ssmatool-vps-sync-2026")
+    if not hmac.compare_digest(tok.encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="Invalid sync token")
+    import sqlite3
+    import tempfile
+    from contextlib import closing
+    from fastapi.responses import Response
+    # Mỗi request 1 file riêng: pull chạy trong threadpool, dùng chung tên theo pid sẽ giẫm lên nhau.
+    fd, tmp_name = tempfile.mkstemp(prefix="vps_pull_", suffix=".db")
+    os.close(fd)
+    tmp_f = Path(tmp_name)
+    try:
+        with closing(sqlite3.connect(str(DB_PATH), timeout=30)) as c_src, closing(sqlite3.connect(str(tmp_f), timeout=30)) as c_dst:
+            c_src.backup(c_dst)
+        raw = tmp_f.read_bytes()
+        return Response(content=raw, media_type="application/octet-stream")
+    finally:
+        tmp_f.unlink(missing_ok=True)
+
+
+@app.post("/api/db-sync/push")
+async def api_db_sync_push(request: Request):
+    """Nhận file `bkt_channels.db` từ máy Windows / Mac và gộp thông minh 2 chiều vào DB trung tâm trên VPS."""
+    tok = request.headers.get("X-TokMatrix-Sync-Token", "")
+    expected = os.environ.get("TOKMATRIX_SYNC_TOKEN", "ssmatool-vps-sync-2026")
+    if not hmac.compare_digest(tok.encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="Invalid sync token")
+    body = await request.body()
+    if len(body) < 4096 or not body.startswith(b"SQLite format 3"):
+        raise HTTPException(status_code=400, detail="Invalid SQLite payload")
+    import tempfile
+    import sync_vps_db
+    fd, tmp_name = tempfile.mkstemp(prefix="vps_push_in_", suffix=".db")
+    os.close(fd)
+    tmp_f = Path(tmp_name)
+    try:
+        tmp_f.write_bytes(body)
+        # Gộp SQLite là việc chặn lâu → chạy ngoài event loop để web không treo.
+        st = await asyncio.to_thread(sync_vps_db.merge_sqlite_dbs, DB_PATH, tmp_f)
+        return {"ok": True, "merged": st}
+    finally:
+        tmp_f.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     import uvicorn

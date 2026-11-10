@@ -40,14 +40,15 @@ class VerifiedTunnelTest(unittest.TestCase):
         tunnel = vm.start_verified_wireguard_proxy(7, "de1.conf", probe=lambda port: port == 4001,
                                                    log=lambda m, level="info": logs.append(m))
         self.assertEqual(tunnel["socks_port"], 4001)
-        self.assertEqual(self.stopped, [7])
-        self.assertIn("dựng lại tunnel lần 2/3", logs[0])
+        # failover_regional_vpn còn tắt tunnel dùng chung "conf:<file>" của server chết
+        self.assertEqual([s for s in self.stopped if s == 7], [7])
+        self.assertTrue(any("dựng lại tunnel lần 2/3" in m for m in logs), logs)
 
     def test_gives_up_with_clear_error_and_leaves_no_tunnel(self):
         with self.assertRaisesRegex(RuntimeError, "không kết nối được tới TikTok sau 3 lần"):
             vm.start_verified_wireguard_proxy(7, "de1.conf", probe=lambda port: False)
         self.assertEqual(len(self.started), 3)
-        self.assertEqual(self.stopped, [7, 7, 7])
+        self.assertEqual([s for s in self.stopped if s == 7], [7, 7, 7])
 
 
 class TunnelCapTest(unittest.TestCase):
@@ -71,9 +72,15 @@ class TunnelCapTest(unittest.TestCase):
         self.assertEqual(vm._make_room_locked(scan=False), ["b"])
         self.assertIn("pub", vm.ACTIVE_TUNNELS)
         vm.ACTIVE_TUNNELS.clear()
-        vm.ACTIVE_TUNNELS.update({"p1": {"pid": 7}, "p2": {"pid": 8}, "p3": {"pid": 9}})
-        self.assertEqual(vm._make_room_locked(scan=False), [])   # chỉ có tunnel đăng bài: không tắt gì
-        self.assertEqual(len(vm.ACTIVE_TUNNELS), 3)
+        old = time.time() - 3600
+        vm.ACTIVE_TUNNELS.update({"p1": {"pid": 7, "started_at": old}, "p2": {"pid": 8, "started_at": old},
+                                  "p3": {"pid": 9, "started_at": time.time()}})
+        with mock.patch.dict(vm._TUNNEL_HOLDERS, {"p1": {1}, "p2": {2}}, clear=True):
+            # p1/p2 có acc giữ (đăng > 10 phút) -> không tắt; p3 không ai giữ nhưng mới dựng -> không tắt
+            self.assertEqual(vm._make_room_locked(scan=False), [])
+            self.assertEqual(len(vm.ACTIVE_TUNNELS), 3)
+            vm.ACTIVE_TUNNELS["p3"]["started_at"] = old   # bỏ quên > 10 phút -> tắt
+            self.assertEqual(vm._make_room_locked(scan=False), ["p3"])
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "cần /proc")

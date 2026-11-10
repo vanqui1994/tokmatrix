@@ -108,3 +108,7 @@ bkt_web/storage/guest_raw/
 bkt_web/storage/kbo_center_videos.json
 bkt_web/storage/k_tiger_nice97_videos.json
 /venv
+
+# cookies trình duyệt xuất ra (chứa phiên đăng nhập)
+cookies.txt
+*_cookies.txt

@@ -1,6 +1,6 @@
 """Tải video nhiều nền tảng cho tab "Tải Video (No-Logo)".
 
-TikTok vẫn đi chocode → tikwm (bản không logo) trong server.py; yt-dlp là nguồn dự phòng cho TikTok và là nguồn chính
+TikTok vẫn đi tikwm (bản không logo) trong server.py; yt-dlp là nguồn dự phòng cho TikTok và là nguồn chính
 cho mọi nền tảng khác trong PLATFORMS. Chỉ nhận link https thuộc các host đã liệt kê (không cho yt-dlp tải URL bất kỳ).
 
 YouTube chặn IP trung tâm dữ liệu: trên VPS (/opt/tokmatrix) link YouTube đi qua một tunnel NordVPN riêng, dùng một
@@ -17,13 +17,17 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import re
 import shutil
+import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 REPO = Path(__file__).resolve().parent.parent
 ON_VPS = str(REPO) == "/opt/tokmatrix"
@@ -41,18 +45,77 @@ PLATFORMS: Dict[str, Dict[str, Any]] = {
     "x": {"label": "X (Twitter)", "hosts": ["x.com", "twitter.com"]},
     "threads": {"label": "Threads", "hosts": ["threads.net", "threads.com"]},
     "bilibili": {"label": "Bilibili", "hosts": ["bilibili.com", "b23.tv"]},
+    "weibo": {"label": "Weibo", "hosts": ["weibo.com", "m.weibo.cn", "weibo.cn"]},
     "pinterest": {"label": "Pinterest", "hosts": ["pinterest.com", "pin.it"]},
     "reddit": {"label": "Reddit", "hosts": ["reddit.com", "redd.it"]},
     "vimeo": {"label": "Vimeo", "hosts": ["vimeo.com"]},
     "dailymotion": {"label": "Dailymotion", "hosts": ["dailymotion.com", "dai.ly"]},
     "snapchat": {"label": "Snapchat", "hosts": ["snapchat.com"]},
+    "buondua": {"label": "Buondua", "hosts": ["buondua.com"]},
 }
 NEEDS_TUNNEL = {"youtube"}
 KUAISHOU_CDP = os.environ.get("TOKMATRIX_KUAISHOU_CDP", "http://127.0.0.1:9340")
 _kuaishou_lock = threading.Lock()  # một tab Kuaishou một lúc: tránh bị coi là bot
 
 _tunnel_lock = threading.Lock()
-_tunnel: Dict[str, Optional[str]] = {"url": None}
+_tunnel: Dict[str, Optional[str]] = {"url": None, "conf": None}
+_bad_dl_confs: set = set()
+
+
+def _open_or_rotate_dl_vpn(force_rotate: bool = False, bad: Optional[str] = None) -> Optional[str]:
+    """Mở hoặc xoay sang 1 tunnel WireGuard VPN mới khi tải/quét YouTube bị chặn IP (hoạt động trên cả Mac & VPS).
+    Mỗi lần xoay sang nước khác. bad = proxy vừa lỗi: luồng khác đã xoay rồi thì dùng luôn tunnel mới, không tắt nó."""
+    if os.environ.get("TOKMATRIX_DL_PROXY") == "0":  # tải thẳng: không mở VPN tải, mỗi lần xoay tốn suất NordVPN (max 10)
+        return None
+    with _tunnel_lock:
+        if _tunnel.get("url") and (not force_rotate or (bad and _tunnel["url"] != bad)):
+            return _tunnel["url"]
+        last_cc = str(_tunnel.get("conf") or "").split("/", 1)[0]
+        try:
+            from bkt_web import vpn_manager
+        except ImportError:
+            import vpn_manager
+        dl_key = f"downloader_{os.getpid()}"
+        if force_rotate:
+            if _tunnel.get("conf"):
+                _bad_dl_confs.add(_tunnel["conf"])
+            _tunnel["url"] = None
+            try:
+                vpn_manager.stop_wireguard_proxy(dl_key)
+            except Exception:
+                pass
+        db = REPO / "bkt_web" / "bkt_channels.db"
+        used: set = set()
+        if db.is_file():
+            try:
+                with sqlite3.connect(str(db)) as conn:
+                    used = {r[0] for r in conn.execute("select vpn_config from channels where vpn_config!=''")}
+            except Exception:
+                pass
+        base = REPO / "bkt_web" / "vpn_configs"
+        by_cc: Dict[str, List[Path]] = {}
+        for c in base.glob("NordVPN_*/**/*.conf"):
+            rel = str(c.relative_to(base))
+            # KR có trần tunnel riêng (TOKMATRIX_MAX_KR_TUNNELS) dành cho kênh KR đăng bài
+            if rel not in used and rel not in _bad_dl_confs and not rel.startswith("NordVPN_South_Korea"):
+                by_cc.setdefault(rel.split("/", 1)[0], []).append(c)
+        countries = sorted(by_cc)
+        if countries:
+            i = countries.index(last_cc) + 1 if last_cc in countries else random.randrange(len(countries))
+            countries = countries[i:] + countries[:i]
+        free = [random.choice(by_cc[cc]) for cc in countries]  # mỗi nước một server ngẫu nhiên
+        for conf in free[:6]:
+            rel = str(conf.relative_to(base))
+            try:
+                t_info = vpn_manager.start_verified_wireguard_proxy(dl_key, rel)
+                _tunnel["url"] = t_info["socks5_url"]
+                _tunnel["conf"] = rel
+                print(f"🛡️ [Downloader VPN] Đã mở VPN {rel} ({_tunnel['url']}) để tải YouTube!", flush=True)
+                return _tunnel["url"]
+            except Exception as e:  # noqa: BLE001
+                _bad_dl_confs.add(rel)
+                print(f"[Downloader] tunnel {rel}: {e}", flush=True)
+        return None
 
 
 def detect_platform(url: str) -> Optional[str]:
@@ -79,69 +142,120 @@ def cookie_file(platform: str) -> Optional[Path]:
     return path if path.is_file() and path.stat().st_size > 0 else None
 
 
+def _find_cli_bin(name: str) -> Optional[str]:
+    candidates = [
+        Path(sys.executable).resolve().parent / name,
+        REPO / ".venv" / "bin" / name,
+        REPO / "venv" / "bin" / name,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return shutil.which(name)
+
+
 def _ytdlp_bin() -> str:
-    venv = REPO / "venv" / "bin" / "yt-dlp"
-    found = str(venv) if venv.exists() else shutil.which("yt-dlp")
+    found = _find_cli_bin("yt-dlp")
     if not found:
         raise RuntimeError("Chưa cài yt-dlp")
     return found
+
+
+def _youtubedl_bin() -> str:
+    found = _find_cli_bin("youtube-dl")
+    if not found:
+        raise RuntimeError("Chưa cài youtube-dl (https://github.com/ytdl-org/youtube-dl)")
+    return found
+
+
+def _port_open(url: str) -> bool:
+    u = urllib.parse.urlparse(url)
+    try:
+        socket.create_connection((u.hostname or "127.0.0.1", u.port or 1080), timeout=2).close()
+        return True
+    except OSError:
+        return False
 
 
 def _proxy(platform: str) -> Optional[str]:
     forced = os.environ.get("TOKMATRIX_DL_PROXY", "")
     if forced == "0":
         return None
-    if forced:
+    # Reup đặt biến này (dùng chung cả tiến trình) theo tunnel của một kênh; tunnel đó tắt thì cổng chết -> dùng tunnel riêng.
+    if forced and _port_open(forced):
         return forced
     if not (ON_VPS and platform in NEEDS_TUNNEL):
         return None
-    with _tunnel_lock:
-        if _tunnel["url"]:
-            return _tunnel["url"]
-        os.environ.setdefault("TOKMATRIX_WIREPROXY_PATH", "/usr/local/bin/wireproxy")
-        try:
-            from bkt_web import vpn_manager
-        except ImportError:
-            import vpn_manager
-        db = REPO / "bkt_web" / "bkt_channels.db"
-        with sqlite3.connect(str(db)) as conn:
-            used = {r[0] for r in conn.execute("select vpn_config from channels where vpn_config!=''")}
-        base = REPO / "bkt_web" / "vpn_configs"
-        # Story Remake lấy config từ cuối danh sách; ở đây lấy từ đầu để hai luồng không tranh một IP.
-        free = [c for c in sorted(base.glob("NordVPN_Germany/**/*.conf")) if str(c.relative_to(base)) not in used]
-        for conf in free[:3]:  # mỗi lần thử ~1 phút: không quét hết hàng nghìn config
-            rel = str(conf.relative_to(base))
-            try:
-                _tunnel["url"] = vpn_manager.start_verified_wireguard_proxy("downloader", rel)["socks5_url"]
-                return _tunnel["url"]
-            except Exception as e:  # noqa: BLE001
-                print(f"[Downloader] tunnel {rel}: {e}", flush=True)
+    os.environ.setdefault("TOKMATRIX_WIREPROXY_PATH", "/usr/local/bin/wireproxy")
+    url = _open_or_rotate_dl_vpn()
+    if not url:
         raise RuntimeError("Không mở được tunnel NordVPN cho YouTube")
+    return url
+
+
+def _has_working_ffmpeg() -> bool:
+    ff = _find_cli_bin("ffmpeg")
+    if not ff:
+        return False
+    try:
+        return subprocess.run([ff, "-version"], capture_output=True, timeout=5).returncode == 0
+    except Exception:
+        return False
 
 
 def download_ytdlp(url: str, platform: str, out_dir: Path) -> Dict[str, Any]:
     """Tải một video bằng yt-dlp vào out_dir; trả thông tin cho bảng downloaded_videos. Lỗi → RuntimeError."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [_ytdlp_bin(), "--no-playlist", "--no-progress", "--no-warnings", "--restrict-filenames",
-           "--max-filesize", str(MAX_BYTES), "--js-runtimes", "node",
-           "-f", "bv*[ext=mp4][height<=1920]+ba[ext=m4a]/b[ext=mp4][height<=1920]/bv*[height<=1920]+ba/b",
-           "--merge-output-format", "mp4", "--remux-video", "mp4",
-           "-o", str(out_dir / f"{platform}_%(id).80s.%(ext)s"),
-           "--print", "after_move:%()j", "--no-simulate"]
+    has_ff = _has_working_ffmpeg()
+    fmt = (
+        "bv*[protocol*=m3u8][vcodec^=avc1][height>=1080][height<=1920]+ba[protocol*=m3u8][language=ko]/"
+        "bv*[protocol*=m3u8][vcodec^=avc1][height>=1080][height<=1920]+ba[protocol*=m3u8][format_note*=original]/"
+        "bv*[protocol*=m3u8][vcodec^=avc1][height>=1080][height<=1920]+ba[protocol*=m3u8]/"
+        "bv*[vcodec^=avc1][height>=1080][height<=1920]+ba[ext=m4a]/"
+        "bv*[ext=mp4][height<=1920]+ba[ext=m4a]/b[ext=mp4][height<=1920]/bv*[height<=1920]+ba/b"
+        if has_ff
+        else "b[ext=mp4][height<=1920]/b[ext=mp4]/18/b"
+    )
+    base_cmd = [_ytdlp_bin(), "--no-playlist", "--no-progress", "--no-warnings", "--restrict-filenames",
+                "--force-overwrites", "--max-filesize", str(MAX_BYTES), "--concurrent-fragments", "8",
+                "--extractor-args", "youtube:player_client=default",
+                "-f", fmt,
+                "-o", str(out_dir / f"{platform}_%(id).80s.%(ext)s"),
+                "--print", "after_move:%()j", "--no-simulate"]
+    if has_ff:
+        base_cmd += ["--merge-output-format", "mp4", "--remux-video", "mp4"]
     cookies = cookie_file(platform)
     if cookies:
-        cmd += ["--cookies", str(cookies)]
+        base_cmd += ["--cookies", str(cookies)]
     proxy = _proxy(platform)
-    if proxy:
-        cmd += ["--proxy", proxy]
-    cmd += ["--", url]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("yt-dlp quá 15 phút")
-    lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
-    if r.returncode != 0 or not lines:
-        err = [l for l in (r.stderr or "").splitlines() if "ERROR" in l] or (r.stderr or "").splitlines()[-1:] or ["yt-dlp lỗi"]
+    r = None
+    lines: List[str] = []
+    tries = 4 if platform == "youtube" else 1  # mỗi lần thử lại một nước VPN khác
+    for attempt in range(tries):
+        cmd = list(base_cmd)
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd += ["--", url]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        except subprocess.TimeoutExpired:
+            if attempt < tries - 1:
+                proxy = _open_or_rotate_dl_vpn(force_rotate=True, bad=proxy)
+                if proxy:
+                    continue
+            raise RuntimeError("yt-dlp quá 15 phút")
+        lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
+        if r.returncode == 0 and lines:
+            break
+        if re.search(r"not available|Private video|been removed|copyright|members-only|confirm your age", r.stderr or "", re.I):
+            break  # lỗi của video, đổi VPN không cứu được
+        if attempt < tries - 1:
+            print(f"⚠️ [Downloader] Tải YouTube lỗi/chặn IP ({url}) — Đổi VPN nước khác (lần {attempt + 1})...", flush=True)
+            proxy = _open_or_rotate_dl_vpn(force_rotate=True, bad=proxy)
+            if not proxy:
+                break
+    if not r or r.returncode != 0 or not lines:
+        err = [l for l in ((r.stderr if r else "") or "").splitlines() if "ERROR" in l] or ((r.stderr if r else "") or "").splitlines()[-1:] or ["yt-dlp lỗi"]
         raise RuntimeError(err[-1].replace("ERROR: ", "")[:300])
     info = json.loads(lines[-1])
     path = Path(info.get("filepath") or info.get("_filename") or "")
@@ -158,6 +272,221 @@ def download_ytdlp(url: str, platform: str, out_dir: Path) -> Dict[str, Any]:
         "cover": info.get("thumbnail") or "",
         "path": path,
     }
+
+
+def download_youtubedl(url: str, platform: str, out_dir: Path) -> Dict[str, Any]:
+    """Tải một video bằng youtube-dl (https://github.com/ytdl-org/youtube-dl) vào out_dir; trả thông tin cho bảng downloaded_videos."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cookies = cookie_file(platform)
+    proxy = _proxy(platform)
+    out_tmpl = str(out_dir / f"{platform}_%(id)s.%(ext)s")
+
+    info: Optional[Dict[str, Any]] = None
+    # 1. Ưu tiên gọi trực tiếp thư viện Python youtube_dl (ytdl-org/youtube-dl)
+    try:
+        import youtube_dl  # type: ignore
+
+        ydl_opts: Dict[str, Any] = {
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "restrictfilenames": True,
+            "max_filesize": MAX_BYTES,
+            "format": "bestvideo[ext=mp4][height<=1920]+bestaudio[ext=m4a]/best[ext=mp4][height<=1920]/best[ext=mp4]/best",
+            "merge_output_format": "mp4",
+            "outtmpl": out_tmpl,
+        }
+        if cookies:
+            ydl_opts["cookiefile"] = str(cookies)
+        if proxy:
+            ydl_opts["proxy"] = proxy
+        with youtube_dl.YoutubeDL(ydl_opts) as ydl:
+            extracted = ydl.extract_info(url, download=True)
+            if isinstance(extracted, dict):
+                if "entries" in extracted and extracted["entries"]:
+                    extracted = extracted["entries"][0]
+                info = dict(extracted)
+                info["_filename"] = ydl.prepare_filename(extracted)
+    except Exception as py_err:
+        # 2. Dự phòng gọi binary CLI youtube-dl
+        cmd = [
+            _youtubedl_bin(),
+            "--no-playlist",
+            "--no-warnings",
+            "--restrict-filenames",
+            "--max-filesize",
+            str(MAX_BYTES),
+            "-f",
+            "bestvideo[ext=mp4][height<=1920]+bestaudio[ext=m4a]/best[ext=mp4][height<=1920]/best[ext=mp4]/best",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            out_tmpl,
+            "--print-json",
+        ]
+        if cookies:
+            cmd += ["--cookies", str(cookies)]
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd += ["--", url]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("youtube-dl quá 10 phút") from py_err
+        lines = [l for l in (r.stdout or "").splitlines() if l.startswith("{")]
+        if r.returncode != 0 or not lines:
+            err = (
+                [l for l in (r.stderr or "").splitlines() if "ERROR" in l]
+                or (r.stderr or "").splitlines()[-1:]
+                or [str(py_err) or "youtube-dl lỗi"]
+            )
+            raise RuntimeError(err[-1].replace("ERROR: ", "")[:300]) from py_err
+        info = json.loads(lines[-1])
+
+    if not info:
+        raise RuntimeError("youtube-dl không trả về metadata video")
+
+    vid_id = str(info.get("id") or "").strip()
+    raw_fn = str(info.get("filepath") or info.get("_filename") or "")
+    path = Path(raw_fn) if raw_fn else out_dir / f"{platform}_{vid_id}.mp4"
+    if not path.is_file():
+        mp4_cand = path.with_suffix(".mp4")
+        if mp4_cand.is_file():
+            path = mp4_cand
+        else:
+            matches = sorted(out_dir.glob(f"{platform}_{vid_id}.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if matches:
+                path = matches[0]
+    if not path.is_file():
+        raise RuntimeError("youtube-dl không tạo ra file trên ổ cứng")
+
+    if path.suffix.lower() != ".mp4":
+        mp4_out = path.with_suffix(".mp4")
+        remux = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(path), "-c:v", "copy", "-c:a", "aac", str(mp4_out)],
+            capture_output=True,
+            timeout=180,
+        )
+        if remux.returncode == 0 and mp4_out.is_file():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            path = mp4_out
+        else:
+            raise RuntimeError(f"File tải về từ youtube-dl không phải MP4 ({path.suffix})")
+
+    return {
+        "provider": "youtube-dl",
+        "id": str(info.get("id") or path.stem),
+        "title": info.get("title") or info.get("description") or path.stem,
+        "author": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
+        "duration": int(info.get("duration") or 0),
+        "cover": info.get("thumbnail") or "",
+        "path": path,
+    }
+
+
+def download_video_engine(
+    url: str,
+    platform: str,
+    out_dir: Path,
+    prefer_engine: str = "youtube-dl",
+) -> Dict[str, Any]:
+    """
+    Tải video kết hợp youtube-dl (https://github.com/ytdl-org/youtube-dl) và yt-dlp:
+    - prefer_engine='youtube-dl' hoặc 'auto': Ưu tiên youtube-dl, nếu nền tảng đổi chữ ký player thì tự động fallback sang yt-dlp.
+    - prefer_engine='youtube-dl-strict': Chỉ dùng youtube-dl.
+    - prefer_engine='yt-dlp': Ưu tiên yt-dlp, nếu lỗi thì fallback sang youtube-dl.
+    """
+    pref = (prefer_engine or "youtube-dl").strip().lower()
+    if pref == "youtube-dl-strict":
+        return download_youtubedl(url, platform, out_dir)
+    if pref == "yt-dlp" or platform == "youtube":
+        engines = [download_ytdlp, download_youtubedl]
+    else:
+        engines = [download_youtubedl, download_ytdlp]
+
+    errs: List[str] = []
+    for eng_fn in engines:
+        try:
+            return eng_fn(url, platform, out_dir)
+        except Exception as e:
+            errs.append(f"{eng_fn.__name__}: {e}")
+            print(f"[Downloader] {eng_fn.__name__} fallback cho {url}: {e}")
+    raise RuntimeError(" | ".join(errs) or "Không thể tải video bằng youtube-dl / yt-dlp")
+
+
+def scan_playlist_flat(
+    target_url: str,
+    platform: str = "youtube",
+    limit: int = 20,
+    prefer_engine: str = "auto",
+) -> List[Dict[str, Any]]:
+    """Quét danh sách video kênh/playlist bằng youtube-dl (ytdl-org/youtube-dl) + yt-dlp."""
+    cookies = cookie_file(platform)
+    proxy = _proxy(platform)
+    pref = (prefer_engine or "auto").strip().lower()
+
+    bins: List[str] = []
+    if pref == "yt-dlp" or platform == "youtube":
+        try:
+            bins.append(_ytdlp_bin())
+        except Exception:
+            pass
+    elif pref in ("youtube-dl", "youtube-dl-strict"):
+        try:
+            bins.append(_youtubedl_bin())
+        except Exception:
+            pass
+        if pref != "youtube-dl-strict":
+            try:
+                bins.append(_ytdlp_bin())
+            except Exception:
+                pass
+    else:
+        for getter in (_ytdlp_bin, _youtubedl_bin):
+            try:
+                bins.append(getter())
+            except Exception:
+                pass
+
+    for vpn_try in range(3 if platform == "youtube" else 1):
+        for bin_path in bins:
+            try:
+                cmd = [
+                    bin_path,
+                    "--flat-playlist",
+                    "--dump-json",
+                    "--no-warnings",
+                    "--socket-timeout",
+                    "10",
+                    "--playlist-end",
+                    str(max(1, limit)),
+                ]
+                if cookies:
+                    cmd += ["--cookies", str(cookies)]
+                if proxy:
+                    cmd += ["--proxy", proxy]
+                cmd += ["--", target_url]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                rows: List[Dict[str, Any]] = []
+                for line in (res.stdout or "").splitlines():
+                    if line.startswith("{"):
+                        try:
+                            rows.append(json.loads(line))
+                        except Exception:
+                            pass
+                if rows:
+                    return rows
+            except Exception as e:
+                print(f"[Downloader] scan_playlist_flat ({Path(bin_path).name}) lỗi {target_url}: {e}")
+        if vpn_try < 2 and platform == "youtube":
+            print(f"⚠️ [Downloader] Quét kênh YouTube bị chặn ({target_url}) — Đang mở VPN để tiếp tục...", flush=True)
+            proxy = _open_or_rotate_dl_vpn(force_rotate=True, bad=proxy)
+            if not proxy:
+                break
+    return []
 
 
 def _ks_photos(obj: Any, out: Optional[list] = None, depth: int = 0) -> list:
