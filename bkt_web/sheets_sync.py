@@ -1,5 +1,5 @@
 """
-GoogleSheetsSyncService — Port từ BaoSamBrowser.Automation.GoogleSheetsSyncService.
+GoogleSheetsSyncService — Port từ SSMAToolBrowser.Automation.GoogleSheetsSyncService.
 
 Hỗ trợ trích xuất Spreadsheet ID từ URL Google Sheets, chuẩn hoá dòng dữ liệu
 để đồng bộ 2 chiều giữa Google Sheets và danh sách tài khoản nuôi nick.

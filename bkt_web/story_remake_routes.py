@@ -63,6 +63,7 @@ class WatchChannel(BaseModel):
 class WatchConfig(BaseModel):
     interval_min: int = Field(60, ge=15, le=1440)
     enabled: bool = True
+    jobs: Optional[int] = Field(None, ge=1, le=3)  # số video chạy song song trong một lượt theo dõi; None = giữ giá trị đang lưu
 
 
 def shorts_url(url: str) -> str:
@@ -88,6 +89,57 @@ def _watch_save(data: Dict[str, Any]) -> None:
     tmp = WATCH.with_suffix(".tmp"); tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1)); tmp.replace(WATCH)
 
 
+def watch_jobs(data: Dict[str, Any], ch: Dict[str, Any]) -> int:
+    """Số luồng (video chạy song song) của một lượt theo dõi: kênh > cấu hình chung (`jobs` trong watch.json) > env > 1."""
+    try:
+        n = int(ch.get("jobs") or data.get("jobs") or os.environ.get("STORY_REMAKE_WATCH_JOBS") or 1)
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(n, 3))
+
+
+PENDING_TASK_STATUSES = ("QUEUED", "PENDING", "WAITING_RENDER", "UPLOADING")
+
+
+def stock_cap(account_id: Any) -> int:
+    """Trần số bài đang chờ đăng của một tài khoản = số bài/ngày được phép × STORY_REMAKE_STOCK_DAYS ngày (0 = không giới hạn).
+
+    Tài khoản khởi động chỉ được 1 bài/ngày (account_pacing) nhưng Story Remake làm video không dừng: 13/10 mỗi acc có 55–70 bài
+    chờ, lịch kéo tới cuối tháng 12 và mỗi video tốn ảnh + TTS. Quá trần thì không mở lượt chạy mới cho kênh gán cho acc đó.
+    """
+    try:
+        days = float(os.environ.get("STORY_REMAKE_STOCK_DAYS", "0") or 0)
+    except ValueError:
+        return 0
+    if days <= 0 or not account_id:
+        return 0
+    try:
+        from bkt_web import account_pacing
+        from bkt_web.autopilot import store as autopilot_store
+        per_day = account_pacing.daily_limit(int(account_id), autopilot_store.get_int("videos_per_day_per_channel") or 6)
+    except Exception:  # noqa: BLE001 — không đọc được nhịp acc: dùng mức 1 bài/ngày (an toàn, ít video nhất)
+        per_day = 1
+    return max(1, int(per_day * days))
+
+
+def pending_count(account_id: Any) -> int:
+    marks = ",".join("?" for _ in PENDING_TASK_STATUSES)
+    with sqlite3.connect(str(CHANNELS_DB), timeout=30) as c:
+        return int(c.execute(f"SELECT COUNT(*) FROM upload_tasks WHERE channel_id=? AND status IN ({marks})",
+                             (int(account_id), *PENDING_TASK_STATUSES)).fetchone()[0])
+
+
+def at_stock_cap(ch: Dict[str, Any]) -> bool:
+    acc = ch.get("account_id")
+    cap = stock_cap(acc)
+    if not cap:
+        return False
+    try:
+        return pending_count(acc) >= cap
+    except Exception:  # noqa: BLE001 — không đếm được thì không chặn
+        return False
+
+
 def watch_tick(now: float | None = None) -> str | None:
     """Một nhịp: nếu rảnh, chạy kênh theo dõi đến hạn lâu nhất chưa chạy. Trả url đã chạy (hoặc None)."""
     now = now or time.time()
@@ -95,11 +147,12 @@ def watch_tick(now: float | None = None) -> str | None:
         data = _watch_load()
         if not data["enabled"] or _runner().get("running"):
             return None
-        due = [c for c in data["channels"] if c.get("enabled", True) and now - c.get("last_run", 0) >= data["interval_min"] * 60]
+        due = [c for c in data["channels"] if c.get("enabled", True) and now - c.get("last_run", 0) >= data["interval_min"] * 60
+               and not at_stock_cap(c)]  # acc đã đủ bài chờ đăng: kênh này nghỉ, không mất last_run nên tới lượt khi bớt bài
         if not due:
             return None
         ch = min(due, key=lambda c: c.get("last_run", 0))
-        _launch(ch["url"], ch.get("limit", 3), 1, ch.get("lang", "auto"), ch.get("images", "imagerouter"), account_id=ch.get("account_id"),
+        _launch(ch["url"], ch.get("limit", 3), watch_jobs(data, ch), ch.get("lang", "auto"), ch.get("images", "imagerouter"), account_id=ch.get("account_id"),
                 translate_to=ch.get("translate_to") or "")
         ch["last_run"] = int(now)
         _watch_save(data)
@@ -107,9 +160,13 @@ def watch_tick(now: float | None = None) -> str | None:
 
 
 def _account_language(account_id: int) -> Dict[str, str]:
-    from bkt_web import muse_remake
-    v = muse_remake.account_voice(account_id)
-    return {"language": v["language"], "niche": v.get("niche") or ""}
+    try:
+        from bkt_web.autopilot import channels as ach
+    except ImportError:
+        from autopilot import channels as ach
+    mapping = ach.get_mapping_for_tiktok(account_id) or {}
+    lang = (mapping.get("language") or ach.account_language(account_id) or "en").lower()
+    return {"language": lang, "niche": mapping.get("niche_id") or ""}
 
 
 def _video_lang(work: Path) -> str:
@@ -130,42 +187,83 @@ def _caption(state: Dict[str, Any], work: Path) -> str:
         return ""
 
 
+_STATE_FILE_CACHE: Dict[str, tuple[int, int, Dict[str, Any], int, bool, bool]] = {}
+
+
+def _read_state_cached(sf: Path) -> Optional[tuple[Dict[str, Any], int, bool, bool]]:
+    key = str(sf)
+    try:
+        st = sf.stat()
+    except OSError:
+        _STATE_FILE_CACHE.pop(key, None)
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _STATE_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+        data, mtime_sec, has_mp4, has_thumb = cached[2], cached[3], cached[4], cached[5]
+        if not has_mp4:
+            has_mp4 = (ROOT / "out" / f"{data.get('id')}.mp4").exists()
+        if not has_thumb:
+            has_thumb = (sf.parent / "img" / "sc00.png").exists()
+        if has_mp4 != cached[4] or has_thumb != cached[5]:
+            _STATE_FILE_CACHE[key] = (sig[0], sig[1], data, mtime_sec, has_mp4, has_thumb)
+        return dict(data), mtime_sec, has_mp4, has_thumb
+    try:
+        data = json.loads(sf.read_text())
+    except Exception:
+        return None
+    mtime_sec = int(st.st_mtime)
+    has_mp4 = (ROOT / "out" / f"{data.get('id')}.mp4").exists()
+    has_thumb = (sf.parent / "img" / "sc00.png").exists()
+    _STATE_FILE_CACHE[key] = (sig[0], sig[1], data, mtime_sec, has_mp4, has_thumb)
+    return dict(data), mtime_sec, has_mp4, has_thumb
+
+
 def enqueue_done() -> int:
     """Video `done` có `account_id`, chưa có task đăng → chép MP4 vào storage và tạo upload_tasks QUEUED ở khung giờ
-    kế tiếp của tài khoản. Lời kể khác ngôn ngữ tài khoản (mỗi tài khoản một nước) → không đăng, ghi `upload_error`."""
+    kế tiếp của tài khoản. Ngôn ngữ caption/hashtag đi theo lời kể của video; không chặn
+    đăng chỉ vì ngôn ngữ video khác ngôn ngữ mặc định của tài khoản."""
     from bkt_web import upload_tasks
+    from bkt_web import account_pacing
+
     n = 0
     for sf in ROOT.glob("*/state.json") if ROOT.exists() else []:
-        try:
-            st = json.loads(sf.read_text())
-        except Exception:
+        entry = _read_state_cached(sf)
+        if not entry:
             continue
+        st = entry[0]
         acc = st.get("account_id")
-        if st.get("status") != "done" or not acc or st.get("upload_task_id") or st.get("upload_error"):
+        old_error = str(st.get("upload_error") or "")
+        language_block = old_error.startswith("Lời kể tiếng ") and old_error.endswith("— không đăng")
+        if st.get("status") != "done" or not acc or st.get("upload_task_id") or (old_error and not language_block):
             continue
         vid, work = st["id"], sf.parent
         src = ROOT / "out" / f"{vid}.mp4"
         if not src.exists():
             continue
         info, lang = _account_language(int(acc)), _video_lang(work)
-        if lang != info["language"]:
-            st["upload_error"] = f"Lời kể tiếng {lang or '?'}, tài khoản đăng tiếng {info['language']} — không đăng"
-            sf.write_text(json.dumps(st, ensure_ascii=False, indent=1))
-            continue
+        if language_block:
+            st.pop("upload_error", None)
         run_id = f"story_remake:{vid}"
         with sqlite3.connect(str(CHANNELS_DB), timeout=30) as c:
             row = c.execute("SELECT id FROM upload_tasks WHERE run_id=? AND channel_id=?", (run_id, int(acc))).fetchone()
             if row:
                 task_id = int(row[0])
             else:
+                if account_pacing.is_channel_inactive(int(acc), c):
+                    st["upload_error"] = f"Kênh #{acc} đã ở THÙNG RÁC/DIE — ngừng xếp lịch"
+                    sf.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+                    _STATE_FILE_CACHE.pop(str(sf), None)
+                    continue
                 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
                 dest = UPLOAD_DIR / f"{vid}.mp4"
                 shutil.copy2(src, dest)
                 task_id = upload_tasks.enqueue_auto(c, int(acc), str(dest), _caption(st, work), niche=info["niche"],
-                                                    language=lang, run_id=run_id)
+                                                    language=lang or info["language"], run_id=run_id)
                 n += 1
         st["upload_task_id"] = task_id
         sf.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+        _STATE_FILE_CACHE.pop(str(sf), None)
     return n
 
 
@@ -187,16 +285,16 @@ _watch_started = False
 
 def start_watch() -> None:
     global _watch_started
-    if _watch_started or os.environ.get("TOKMATRIX_STORY_WATCH", "1") == "0":
-        return
-    _watch_started = True
-    threading.Thread(target=_watch_loop, name="story-remake-watch", daemon=True).start()
     if os.environ.get("TOKMATRIX_KUAISHOU_VECTOR", "1") != "0":
         try:
             from bkt_web import kuaishou_vector
             kuaishou_vector.start()
         except Exception as exc:  # noqa: BLE001 — không chặn Story Remake
             print(f"[kuaishou-vector] start: {exc}")
+    if _watch_started or os.environ.get("TOKMATRIX_STORY_WATCH", "1") == "0":
+        return
+    _watch_started = True
+    threading.Thread(target=_watch_loop, name="story-remake-watch", daemon=True).start()
 
 
 def _runner() -> Dict[str, Any]:
@@ -231,20 +329,21 @@ def _videos(running: bool = True) -> List[Dict[str, Any]]:
     out = []
     if not ROOT.exists():
         return out
+    seen_dirs = set()
     for state in ROOT.glob("*/state.json"):
-        try:
-            s = json.loads(state.read_text())
-        except Exception:
+        seen_dirs.add(state.parent.name)
+        entry = _read_state_cached(state)
+        if not entry:
             continue
-        work = state.parent
-        s["updated"] = int(state.stat().st_mtime)
-        s["has_mp4"] = (ROOT / "out" / f"{s.get('id')}.mp4").exists()
-        s["has_thumb"] = (work / "img" / "sc00.png").exists()
+        s, mtime_sec, has_mp4, has_thumb = entry
+        s["updated"] = mtime_sec
+        s["has_mp4"] = has_mp4
+        s["has_thumb"] = has_thumb
         s.setdefault("status", "running" if running else "stopped")
         out.append(s)
     # video đang chạy (chưa có state.json)
     for work in ROOT.iterdir():
-        if work.is_dir() and work.name not in ("out",) and not (work / "state.json").exists() and (work / "vo.mp3").exists():
+        if work.name not in ("out",) and work.name not in seen_dirs and work.is_dir() and not (work / "state.json").exists() and (work / "vo.mp3").exists():
             steps = [n for n in ("words.json", "plan.json", "sources.json") if (work / n).exists()]
             out.append({"id": work.name, "status": "running" if running else "stopped", "step": steps[-1] if steps else "vo.mp3", "updated": int(work.stat().st_mtime),
                         "has_mp4": False, "has_thumb": (work / "img" / "sc00.png").exists()})
@@ -252,12 +351,8 @@ def _videos(running: bool = True) -> List[Dict[str, Any]]:
 
 
 def muse_idle() -> bool:
-    """Muse rảnh cho Story Remake: Kuaishou → Muse không còn nguồn nào bật."""
-    try:
-        from bkt_web import muse_remake
-        return not any(s.get("enabled") for s in muse_remake.sources())
-    except Exception:  # noqa: BLE001 — không đọc được thì giữ ImageRouter
-        return False
+    """Muse đã gỡ: luôn giữ ImageRouter cho Story Remake."""
+    return False
 
 
 def _launch(url: str, limit: int, jobs: int, lang: str, images: str, resumed: bool = False, resumes: int = 0,
@@ -267,9 +362,6 @@ def _launch(url: str, limit: int, jobs: int, lang: str, images: str, resumed: bo
     cmd = [sys.executable, str(TOOL), mode, url] + (["--limit", str(limit), "--jobs", str(jobs)] if mode == "channel" else []) + ["--lang", lang]
     if vid and mode == "video":
         cmd += ["--id", vid]  # làm lại đúng thư mục video cũ (state.json, ảnh đã vẽ được dùng lại)
-    log = open(LOG, "a" if resumed else "w")
-    if resumed:
-        log.write(f"\n[{time.strftime('%H:%M:%S')}] tự chạy tiếp sau khi web app khởi động lại\n"); log.flush()
     # Chủ kênh 06/10: Muse dành cho Kuaishou remake (muse_remake), Antigravity cho Matrix → Story Remake vẽ bằng ImageRouter
     # (Cloudflare dự phòng). Khi Kuaishou → Muse không có nguồn nào bật (tạm ngưng), Muse rảnh nên Story Remake dùng Muse
     # trước (cảnh lỗi/đứng > STORY_REMAKE_MUSE_STALL vẫn do ImageRouter vẽ bù); bật lại nguồn Kuaishou là quay về ImageRouter.
@@ -277,8 +369,12 @@ def _launch(url: str, limit: int, jobs: int, lang: str, images: str, resumed: bo
     env = {**os.environ, "STORY_REMAKE_IMAGES": images, "STORY_REMAKE_ACCOUNT": str(account_id or ""),
            "STORY_REMAKE_TRANSLATE": translate_to or ""}
     from bkt_web.autopilot.proc import lower_priority
-    proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env,
-                            preexec_fn=lower_priority)
+    with open(LOG, "a" if resumed else "w", encoding="utf-8") as log:
+        if resumed:
+            log.write(f"\n[{time.strftime('%H:%M:%S')}] tự chạy tiếp sau khi web app khởi động lại\n")
+            log.flush()
+        proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env,
+                                preexec_fn=lower_priority)
     RUNNER.write_text(json.dumps({"pid": proc.pid, "url": url, "limit": limit, "jobs": jobs, "lang": lang, "images": images,
                                   "started": int(time.time()), "active": True, "resumes": resumes, "account_id": account_id,
                                   "translate_to": translate_to}))
@@ -288,16 +384,20 @@ def _launch(url: str, limit: int, jobs: int, lang: str, images: str, resumed: bo
 def resume_interrupted() -> None:
     """Gọi lúc server khởi động: lượt chạy chưa xong (active, tiến trình đã chết theo web app) → chạy lại, tool tự bỏ qua video đã xong.
     Cũng bật luồng theo dõi kênh Shorts."""
-    start_watch()
-    info = _runner()
-    if info.get("active") and not info.get("running") and info.get("url"):
-        n = int(info.get("resumes", 0)) + 1
-        if n > MAX_RESUMES:  # chết liên tục (SIGKILL/OOM) → thôi, không chạy lại mãi mỗi lần web app khởi động
-            info.pop("running", None); info["active"] = False
-            RUNNER.write_text(json.dumps(info))
-            return
-        _launch(info["url"], info.get("limit", 5), info.get("jobs", 1), info.get("lang", "auto"), info.get("images", "imagerouter"), resumed=True, resumes=n,
-                account_id=info.get("account_id"), translate_to=info.get("translate_to") or "")
+    try:
+        info = _runner()
+        if info.get("active") and not info.get("running") and info.get("url"):
+            n = int(info.get("resumes", 0)) + 1
+            if n > MAX_RESUMES:  # chết liên tục (SIGKILL/OOM) → thôi, không chạy lại mãi mỗi lần web app khởi động
+                info.pop("running", None); info["active"] = False
+                RUNNER.write_text(json.dumps(info))
+                return
+            _launch(info["url"], info.get("limit", 5), info.get("jobs", 1), info.get("lang", "auto"), info.get("images", "imagerouter"), resumed=True, resumes=n,
+                    account_id=info.get("account_id"), translate_to=info.get("translate_to") or "")
+    finally:
+        # Luồng theo dõi khởi động SAU khi lượt dở đã được chạy tiếp: nếu khởi động trước, nhịp đầu thấy chưa có lượt nào
+        # đang chạy và mở thêm một lượt nữa (13/10: Lichtenweit + StoryFunken chạy chồng sau khi web app restart).
+        start_watch()
 
 
 @router.get("/status")
@@ -421,22 +521,33 @@ def watch_add(ch: WatchChannel):
     return {"added": url, "started": watch_tick()}  # rảnh thì chạy ngay kênh vừa thêm
 
 
+def _match_watch_url(raw: str) -> set:
+    urls = {(raw or "").strip()}
+    try:
+        urls.add(shorts_url(raw))
+    except ValueError:
+        pass
+    return urls
+
+
 @router.post("/watch/remove")
 def watch_remove(ch: WatchChannel):
+    targets = _match_watch_url(ch.url)
     with WATCH_LOCK:
         data = _watch_load()
         n = len(data["channels"])
-        data["channels"] = [c for c in data["channels"] if c["url"] != ch.url]
+        data["channels"] = [c for c in data["channels"] if c["url"] not in targets]
         _watch_save(data)
     return {"removed": n != len(data["channels"])}
 
 
 @router.post("/watch/toggle")
 def watch_toggle(ch: WatchChannel):
+    targets = _match_watch_url(ch.url)
     with WATCH_LOCK:
         data = _watch_load()
         for c in data["channels"]:
-            if c["url"] == ch.url:
+            if c["url"] in targets:
                 c["enabled"] = not c.get("enabled", True)
                 _watch_save(data)
                 return {"enabled": c["enabled"]}
@@ -446,7 +557,10 @@ def watch_toggle(ch: WatchChannel):
 @router.put("/watch/config")
 def watch_config(cfg: WatchConfig):
     with WATCH_LOCK:
-        data = _watch_load(); data.update(interval_min=cfg.interval_min, enabled=cfg.enabled); _watch_save(data)
+        data = _watch_load(); data.update(interval_min=cfg.interval_min, enabled=cfg.enabled)
+        if cfg.jobs:
+            data["jobs"] = cfg.jobs
+        _watch_save(data)
     return data
 
 
@@ -486,17 +600,15 @@ def _autopilot_niches() -> Dict[int, str]:
 
 @router.get("/sources")
 def sources_by_account():
-    from bkt_web import muse_remake
     from bkt_web import kuaishou_vector
     watch = {c["account_id"]: c for c in _watch_load()["channels"] if c.get("account_id")}
-    ks = {s["channel_id"]: s for s in muse_remake.sources()}
     kv = {s["channel_id"]: s for s in kuaishou_vector.sources()}
     niches = _autopilot_niches()
     with sqlite3.connect(str(CHANNELS_DB), timeout=30) as c:
         rows = c.execute("SELECT id, username, country, status FROM channels ORDER BY username").fetchall()
     out = []
     for cid, name, country, status in rows:
-        y, k = watch.get(cid), ks.get(cid) or kv.get(cid)
+        y, k = watch.get(cid), kv.get(cid)
         out.append({"id": cid, "name": name or f"#{cid}", "country": country or "", "status": status or "",
                     "language": _account_language(cid)["language"], "autopilot_niche": niches.get(cid, ""),
                     "kind": "youtube" if y else ("kuaishou" if k else ""),
@@ -511,25 +623,20 @@ def sources_by_account():
 
 def _set_source(row: SourceRow, data: Dict[str, Any]) -> str:
     """Gán nguồn cho một tài khoản (data = watch.json đang khoá). Trả loại nguồn sau khi lưu."""
-    from bkt_web import muse_remake
+    from bkt_web import kuaishou_vector, multi_downloader
     kind = source_kind(row.url)
     url = shorts_url(row.url) if kind == "youtube" else row.url.strip()
     acc = row.account_id
     old_y = next((c for c in data["channels"] if c.get("account_id") == acc), None)
-    from bkt_web import kuaishou_vector
-    old_k = next((s for s in muse_remake.sources() if s["channel_id"] == acc), None)
     old_v = next((s for s in kuaishou_vector.sources() if s["channel_id"] == acc), None)
-    want_v = kind == "kuaishou" and row.vector
-    if old_v and not (want_v and old_v["profile_url"] == muse_remake.multi_downloader.kuaishou_profile_url(url)):
+    want_v = kind == "kuaishou"
+    if old_v and not (want_v and old_v["profile_url"] == multi_downloader.kuaishou_profile_url(url)):
         kuaishou_vector.delete_source(old_v["id"])
         old_v = None
     if kind == "youtube":
         other = next((c for c in data["channels"] if c["url"] == url and c.get("account_id") != acc), None)
         if other:
             raise ValueError("Kênh YouTube này đã gán cho tài khoản khác (một kênh ↔ một tài khoản)")
-    if old_k and not (kind == "kuaishou" and not row.vector and old_k["profile_url"] == muse_remake.multi_downloader.kuaishou_profile_url(url)):
-        muse_remake.delete_source(old_k["id"])
-        old_k = None
     if old_y and not (kind == "youtube" and old_y["url"] == url):
         data["channels"].remove(old_y)
         old_y = None
@@ -547,11 +654,6 @@ def _set_source(row: SourceRow, data: Dict[str, Any]) -> str:
         else:
             kuaishou_vector.add_source(url, acc, min(row.per_day, 10), row.matrix_channel_id)
         return "kuaishou_vector"
-    elif kind == "kuaishou":
-        if old_k:
-            muse_remake.update_source(old_k["id"], per_day=min(row.per_day, 10))
-        else:
-            muse_remake.add_source(url, acc, min(row.per_day, 10))
     return kind
 
 

@@ -17,9 +17,13 @@
       const filter = ctx.params.status || '';
       const list = filter ? st.videos.filter((v) => v.status === filter) : st.videos;
       const counts = st.videos.reduce((a, v) => ((a[v.status] = (a[v.status] || 0) + 1), a), {});
-      el.innerHTML = runnerBanner(st) + `<div class="d-flex flex-wrap gap-2 mb-3">
+      const ds = st.drive_sync || {};
+      el.innerHTML = runnerBanner(st) + `<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
         <a class="btn btn-sm btn-outline-secondary ${filter ? '' : 'active'}" href="#/story-remake/videos">Tất cả <span class="badge text-bg-secondary">${st.videos.length}</span></a>
         ${Object.entries(counts).map(([s, n]) => `<a class="btn btn-sm btn-outline-secondary ${s === filter ? 'active' : ''}" href="#/story-remake/videos?status=${s}">${App.STATUS_LABEL[s] || s} <span class="badge text-bg-${STATUS[s] || 'secondary'}">${n}</span></a>`).join('')}
+        <button class="btn btn-sm ${ds.running ? 'btn-info' : 'btn-outline-success'} ms-auto" data-action="sync-drive" title="${esc(ds.remote || 'gdrive:TokMatrix/story-remake')}">
+          <i class="bi bi-cloud-arrow-up me-1"></i>${ds.running ? 'Đang đồng bộ Drive…' : 'Đồng bộ Google Drive'}
+        </button>
         </div>` + (list.length ? `<div class="media-grid">${list.map((v) => `
         <div class="card media-card">
           <div class="media-thumb" style="${v.has_thumb ? `background-image:url('/api/story-remake/thumb/${encodeURIComponent(v.id)}')` : ''}">${v.has_thumb ? '' : '<i class="bi bi-film fs-1"></i>'}</div>
@@ -44,6 +48,13 @@
         catch (e) { toast(e.message, 'danger'); }
       },
       async stop() { if (await confirm('Dừng lượt chạy hiện tại?')) { await api.post('/api/story-remake/stop'); toast('Đã dừng', 'success'); load(); } },
+      async 'sync-drive'() {
+        try {
+          const r = await api.post('/api/story-remake/drive-sync');
+          toast(`Đang đồng bộ ${r.local_mp4s || ''} video lên ${r.remote || 'Google Drive'}`, 'success');
+          load();
+        } catch (e) { toast(e.message, 'danger'); }
+      },
     });
     await load();
     ctx.every(8000, load);

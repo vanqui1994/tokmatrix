@@ -19,7 +19,8 @@ def public_verdict(html: str) -> dict:
     if not match:
         return {"verdict": "unknown", "index_enabled": None, "reason": "Không đọc được dữ liệu video công khai"}
     try:
-        detail = json.loads(match.group(1))["__DEFAULT_SCOPE__"]["webapp.reflow.video.detail"]
+        scope = json.loads(match.group(1))["__DEFAULT_SCOPE__"]
+        detail = scope.get("webapp.video-detail") or scope.get("webapp.reflow.video.detail") or {}
     except (KeyError, TypeError, ValueError):
         return {"verdict": "unknown", "index_enabled": None, "reason": "Phản hồi trang video không hợp lệ"}
     code = detail.get("statusCode")

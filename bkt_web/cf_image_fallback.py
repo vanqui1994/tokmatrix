@@ -386,6 +386,14 @@ def _cf_ready(token: str) -> bool:
     return bool(token) and time.time() >= _cooldown_until
 
 
+def _gemini_web_ready() -> bool:
+    try:
+        from bkt_web import chatgpt_web
+        return chatgpt_web.image_ready()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def process_task(task: Dict[str, Any], token: str, client: Optional[httpx.Client] = None) -> bool:
     global _cooldown_until
     ir_error = ""
@@ -442,7 +450,7 @@ def run_once(limit: Optional[int] = None, now: Optional[float] = None,
     if not ENABLED:
         return 0
     token = _token()
-    if not imagerouter_image.available() and not _cf_ready(token):
+    if not _gemini_web_ready() and not imagerouter_image.available() and not _cf_ready(token):
         return 0
     now = now or time.time()
     free = (limit if limit is not None else CONCURRENCY) - len(_in_flight)

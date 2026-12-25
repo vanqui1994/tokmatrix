@@ -61,6 +61,8 @@ CITY_COORDS: Dict[str, tuple] = {
     "Edinburgh": (55.9533, -3.1883),
     "Glasgow": (55.8642, -4.2518),
     "Paris": (48.8566, 2.3522),
+    "Marseille": (43.2965, 5.3698),
+    "Lyon": (45.7640, 4.8357),
     "Madrid": (40.4168, -3.7038),
     "Amsterdam": (52.3676, 4.9041),
     "Milan": (45.4642, 9.1900),
@@ -68,8 +70,11 @@ CITY_COORDS: Dict[str, tuple] = {
     "Warsaw": (52.2297, 21.0122),
     "New York": (40.7128, -74.0060),
     "Los Angeles": (34.0522, -118.2437),
+    "Seattle": (47.6062, -122.3321),
     "Seoul": (37.5665, 126.9780),
     "Tokyo": (35.6762, 139.6503),
+    "Bangkok": (13.7563, 100.5018),
+    "Jakarta": (-6.2088, 106.8456),
     "Sofia": (42.6977, 23.3219),
     "Luxembourg": (49.6116, 6.1319),
 }
@@ -78,16 +83,18 @@ COUNTRY_CAPITALS: Dict[str, str] = {
     "DE": "Berlin", "GB": "London", "UK": "London", "FR": "Paris",
     "ES": "Madrid", "IT": "Milan", "NL": "Amsterdam", "PL": "Warsaw",
     "SE": "Stockholm", "US": "New York", "KR": "Seoul", "JP": "Tokyo",
-    "BG": "Sofia", "LU": "Luxembourg",
+    "TH": "Bangkok", "ID": "Jakarta", "BG": "Sofia", "LU": "Luxembourg",
 }
 
 FALLBACK_TIMEZONE = "Europe/Berlin"
 FALLBACK_COORDS = CITY_COORDS["Berlin"]
 
-# Cờ Chrome bịt đường rò IP thật của WebRTC ra ngoài tunnel SOCKS5.
+# Cờ Chrome bịt đường rò IP thật của WebRTC ra ngoài tunnel SOCKS5 + ẩn thanh cảnh báo --host-resolver-rules.
 WEBRTC_ARGS: List[str] = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--test-type",
+    "--disable-infobars",
 ]
 
 GEO_ORIGINS = ("https://www.tiktok.com", "https://tiktok.com")
@@ -189,7 +196,54 @@ def chrome_launch_args(cfg: Dict[str, Any]) -> List[str]:
         # người dùng xem qua noVNC không bấm được gì nữa. Kho mật khẩu "basic"
         # giữ dữ liệu ngay trong thư mục profile nên không cần keyring.
         # Cookie phiên của kênh vẫn được mã hoá Fernet trong database của ứng dụng.
-        args.append("--password-store=basic")
+        args.extend(["--password-store=basic", "--no-sandbox", "--disable-dev-shm-usage"])
+
+    # Tự động nạp bộ Chrome Extensions giải Captcha AdsSpeed (TikTok/GeeTest Slider, Turnstile, reCAPTCHA v2, Text/Math)
+    try:
+        ext_dirs: List[str] = []
+        cap_root = Path(__file__).resolve().parent.parent / "captcha-resolver"
+        if not cap_root.is_dir():
+            cap_root = Path(__file__).resolve().parent.parent.parent / "SSMATool" / "captcha-resolver"
+        if cap_root.is_dir():
+            for folder in ("slider_solver", "click_solver", "recaptcha_solver", "captcha_solver"):
+                ext_dir = cap_root / folder
+                if not (ext_dir / "manifest.json").exists():
+                    continue
+                cfg_file = ext_dir / "andanh_cfg.json"
+                ext_enabled = True
+                if cfg_file.exists():
+                    try:
+                        ext_enabled = bool(json.loads(cfg_file.read_text(encoding="utf-8")).get("enabled", True))
+                    except Exception:
+                        ext_enabled = True
+                if ext_enabled:
+                    ext_dirs.append(str(ext_dir.resolve()))
+        # Bổ sung bộ Extensions gốc từ SSMATool 1.5.9.3 (webrtcblockext, achicaptcha_chrome, omocaptcha_chrome)
+        ssma_ext_root = Path(__file__).resolve().parent.parent / "data" / "extensions"
+        if not ssma_ext_root.is_dir():
+            ssma_ext_root = Path(__file__).resolve().parent.parent.parent / "SSMATool" / "data" / "extensions"
+        if ssma_ext_root.is_dir():
+            for folder in ("webrtcblockext", "achicaptcha_chrome", "omocaptcha_chrome"):
+                ext_dir = ssma_ext_root / folder
+                if (ext_dir / "manifest.json").exists():
+                    cfg_file = ext_dir / "andanh_cfg.json"
+                    ext_enabled = True
+                    if cfg_file.exists():
+                        try:
+                            ext_enabled = bool(json.loads(cfg_file.read_text(encoding="utf-8")).get("enabled", True))
+                        except Exception:
+                            ext_enabled = True
+                    if ext_enabled:
+                        ext_dirs.append(str(ext_dir.resolve()))
+        if ext_dirs:
+            joined = ",".join(ext_dirs)
+            args.extend([
+                "--disable-features=DisableLoadExtensionCommandLineSwitch",
+                f"--disable-extensions-except={joined}",
+                f"--load-extension={joined}",
+            ])
+    except Exception:
+        pass
     return args
 
 

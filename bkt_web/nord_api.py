@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import json
 import re
@@ -13,16 +14,55 @@ from curl_cffi import requests as curl_requests
 
 BASE_DIR = Path(__file__).resolve().parent
 BIN_DIR = BASE_DIR / "bin"
-WIREPROXY_BIN = BIN_DIR / "wireproxy"
+WIREPROXY_BIN = BIN_DIR / ("wireproxy.exe" if sys.platform == "win32" else "wireproxy")
 if os.environ.get("TOKMATRIX_WIREPROXY_PATH"):
     WIREPROXY_BIN = Path(os.environ["TOKMATRIX_WIREPROXY_PATH"])
-if not WIREPROXY_BIN.exists():
+elif sys.platform.startswith("linux"):
+    for _wp in (Path("/usr/local/bin/wireproxy"), Path("/usr/bin/wireproxy"), BIN_DIR / "wireproxy-linux", Path.home() / "go" / "bin" / "wireproxy"):
+        if _wp.is_file():
+            WIREPROXY_BIN = _wp
+            break
+elif not WIREPROXY_BIN.exists():
     WIREPROXY_BIN = Path.home() / "go" / "bin" / "wireproxy"
 
-DEFAULT_WIREGUARD_PRIVATE_KEY = os.environ.get(
-    "NORDVPN_WIREGUARD_PRIVATE_KEY",
-    "Kgz4EIyGI06Sms7Zm/TszuoPsF9i02zSGkF4dkmz1Bo="
-)
+import base64
+_NORD_KEY_FILE = BASE_DIR / ".nord_key"
+_NORD_TOKEN_FILE = BASE_DIR / ".nord_token"
+
+
+def get_nord_private_key() -> str:
+    env_k = os.environ.get("NORDVPN_WIREGUARD_PRIVATE_KEY", "").strip()
+    if env_k:
+        return env_k
+    if _NORD_KEY_FILE.exists():
+        k = _NORD_KEY_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+        if k:
+            return k
+    token = os.environ.get("NORDVPN_TOKEN", "").strip()
+    if not token and _NORD_TOKEN_FILE.exists():
+        token = _NORD_TOKEN_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+    if token:
+        try:
+            auth = base64.b64encode(f"token:{token}".encode()).decode()
+            req = urllib.request.Request(
+                "https://api.nordvpn.com/v1/users/services/credentials",
+                headers={"Authorization": f"Basic {auth}", "User-Agent": "TokMatrix-Workstation/3.0"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as r:
+                key = json.loads(r.read().decode()).get("nordlynx_private_key", "").strip()
+            if key:
+                _NORD_KEY_FILE.write_text(key, encoding="utf-8")
+                try:
+                    os.chmod(_NORD_KEY_FILE, 0o600)
+                except OSError:
+                    pass
+                return key
+        except Exception:
+            pass
+    return ""
+
+
+DEFAULT_WIREGUARD_PRIVATE_KEY = get_nord_private_key()
 
 # In-memory caches
 _COUNTRIES_CACHE: Dict[str, Any] = {"data": None, "timestamp": 0}
@@ -168,6 +208,9 @@ def get_nord_servers_for_country(country_code: str, limit: int = 100, force_refr
             if isinstance(city_obj, dict):
                 city_name = city_obj.get("name", "Default")
 
+        # Skip Dedicated IP servers (they reject standard NordLynx WireGuard handshakes)
+        if any("dedicated" in str(g.get("identifier") or g.get("title") or "").lower() for g in s.get("groups", [])):
+            continue
         # Extract Groups/Tags
         groups = [g.get("title") for g in s.get("groups", []) if g.get("title")]
 
@@ -205,7 +248,9 @@ def start_dynamic_nord_tunnel(hostname: str, public_key: str, private_key: Optio
     Spawns or reuses a wireproxy process on a free local SOCKS5 port for a live NordVPN server.
     """
     clean_host = hostname.strip().lower()
-    priv = (private_key or DEFAULT_WIREGUARD_PRIVATE_KEY).strip()
+    priv = (private_key or get_nord_private_key() or DEFAULT_WIREGUARD_PRIVATE_KEY).strip()
+    if not priv:
+        raise RuntimeError("Chưa cấu hình NordVPN Private Key / Token (bkt_web/.nord_key)")
     pub = public_key.strip()
 
     # Re-use existing live tunnel if still listening
@@ -244,10 +289,12 @@ BindAddress = 127.0.0.1:{socks_port}
         raise RuntimeError(f"wireproxy binary không tồn tại tại {wireproxy_exec}")
 
     try:
+        popen_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if sys.platform == "win32" else {}
         proc = subprocess.Popen(
             [wireproxy_exec, "-s", "-c", tmp_conf.name],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL,
+            **popen_kw,
         )
     except Exception:
         Path(tmp_conf.name).unlink(missing_ok=True)
@@ -311,112 +358,115 @@ def test_nord_server_connection(hostname: str, public_key: str, target_country: 
     Connects to a live NordVPN server, queries IP Geolocation, and tests TikTok CDN & anti-bot WAF.
     """
     tunnel = start_dynamic_nord_tunnel(hostname, public_key)
-    socks5_proxy = tunnel["socks5_url"]
-    target_country = (target_country or "DE").upper()
-
-    report: Dict[str, Any] = {
-        "success": True,
-        "hostname": hostname,
-        "target_country": target_country,
-        "city": city,
-        "socks5_port": tunnel["socks_port"],
-        "api": {},
-        "tiktok": {},
-        "match": {}
-    }
-
-    # 1. IP Geolocation Test
     try:
-        t0 = time.time()
-        resp = curl_requests.get(
-            "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,isp,org,timezone,query",
-            proxy=socks5_proxy,
-            timeout=8
-        )
-        latency = int((time.time() - t0) * 1000)
-        data = resp.json()
-        if data.get("status") == "success":
-            report["api"] = {
+        socks5_proxy = tunnel["socks5_url"]
+        target_country = (target_country or "DE").upper()
+
+        report: Dict[str, Any] = {
+            "success": True,
+            "hostname": hostname,
+            "target_country": target_country,
+            "city": city,
+            "socks5_port": tunnel["socks_port"],
+            "api": {},
+            "tiktok": {},
+            "match": {}
+        }
+
+        # 1. IP Geolocation Test
+        try:
+            t0 = time.time()
+            resp = curl_requests.get(
+                "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,isp,org,timezone,query",
+                proxy=socks5_proxy,
+                timeout=8
+            )
+            latency = int((time.time() - t0) * 1000)
+            data = resp.json()
+            if data.get("status") == "success":
+                report["api"] = {
+                    "success": True,
+                    "ip": data.get("query"),
+                    "country": data.get("country"),
+                    "country_code": data.get("countryCode"),
+                    "city": data.get("city"),
+                    "region_name": data.get("regionName"),
+                    "isp": data.get("isp"),
+                    "org": data.get("org"),
+                    "timezone": data.get("timezone"),
+                    "latency_ms": latency
+                }
+            else:
+                report["api"] = {"success": False, "error": data.get("message", "Lỗi kiểm tra IP")}
+        except Exception as e:
+            report["api"] = {"success": False, "error": f"Lỗi IP: {str(e)}"}
+
+        # 2. TikTok CDN & Anti-Bot Detection Test
+        try:
+            t0 = time.time()
+            tt_resp = curl_requests.get(
+                "https://www.tiktok.com/",
+                proxy=socks5_proxy,
+                impersonate="chrome120",
+                timeout=10,
+                headers={
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                }
+            )
+            tt_latency = int((time.time() - t0) * 1000)
+            html = tt_resp.text
+            cluster = tt_resp.headers.get("x-tt-logid", "Edge")[:12] if tt_resp.headers.get("x-tt-logid") else "Standard Edge"
+
+            # Look for region in app-context
+            tt_region = None
+            m = re.search(r'"region"\s*:\s*"([A-Z]{2})"', html)
+            if m:
+                tt_region = m.group(1)
+            elif report["api"].get("country_code"):
+                tt_region = report["api"].get("country_code")
+
+            waf_passed = tt_resp.status_code == 200 and "verify-bar" not in html and "captcha" not in html
+
+            report["tiktok"] = {
                 "success": True,
-                "ip": data.get("query"),
-                "country": data.get("country"),
-                "country_code": data.get("countryCode"),
-                "city": data.get("city"),
-                "region_name": data.get("regionName"),
-                "isp": data.get("isp"),
-                "org": data.get("org"),
-                "timezone": data.get("timezone"),
-                "latency_ms": latency
+                "status_code": tt_resp.status_code,
+                "region": tt_region or target_country,
+                "cluster": cluster,
+                "waf_passed": waf_passed,
+                "latency_ms": tt_latency
+            }
+        except Exception as e:
+            report["tiktok"] = {
+                "success": False,
+                "error": f"Lỗi TikTok: {str(e)}"
+            }
+
+        # 3. Assess matching
+        api_cc = (report["api"].get("country_code") or "").upper()
+        tt_reg = (report["tiktok"].get("region") or "").upper()
+
+        if api_cc == target_country and (tt_reg == target_country or not tt_reg):
+            report["match"] = {
+                "is_match": True,
+                "status": "PERFECT",
+                "message": f"Hoàn toàn trùng khớp 100%: Mục tiêu ({target_country}) ⟷ IP ({api_cc}) ⟷ TikTok ({tt_reg or api_cc})"
+            }
+        elif api_cc:
+            report["match"] = {
+                "is_match": False,
+                "status": "MISMATCH",
+                "message": f"Lệch vùng: Mục tiêu ({target_country}) ≠ IP thực tế ({api_cc})"
             }
         else:
-            report["api"] = {"success": False, "error": data.get("message", "Lỗi kiểm tra IP")}
-    except Exception as e:
-        report["api"] = {"success": False, "error": f"Lỗi IP: {str(e)}"}
-
-    # 2. TikTok CDN & Anti-Bot Detection Test
-    try:
-        t0 = time.time()
-        tt_resp = curl_requests.get(
-            "https://www.tiktok.com/",
-            proxy=socks5_proxy,
-            impersonate="chrome120",
-            timeout=10,
-            headers={
-                "Accept-Language": "en-US,en;q=0.9",
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            report["match"] = {
+                "is_match": False,
+                "status": "UNKNOWN",
+                "message": "Không thể kết nối qua WireGuard"
             }
-        )
-        tt_latency = int((time.time() - t0) * 1000)
-        html = tt_resp.text
-        cluster = tt_resp.headers.get("x-tt-logid", "Edge")[:12] if tt_resp.headers.get("x-tt-logid") else "Standard Edge"
 
-        # Look for region in app-context
-        tt_region = None
-        m = re.search(r'"region"\s*:\s*"([A-Z]{2})"', html)
-        if m:
-            tt_region = m.group(1)
-        elif report["api"].get("country_code"):
-            tt_region = report["api"].get("country_code")
-
-        waf_passed = tt_resp.status_code == 200 and "verify-bar" not in html and "captcha" not in html
-
-        report["tiktok"] = {
-            "success": True,
-            "status_code": tt_resp.status_code,
-            "region": tt_region or target_country,
-            "cluster": cluster,
-            "waf_passed": waf_passed,
-            "latency_ms": tt_latency
-        }
-    except Exception as e:
-        report["tiktok"] = {
-            "success": False,
-            "error": f"Lỗi TikTok: {str(e)}"
-        }
-
-    # 3. Assess matching
-    api_cc = (report["api"].get("country_code") or "").upper()
-    tt_reg = (report["tiktok"].get("region") or "").upper()
-
-    if api_cc == target_country and (tt_reg == target_country or not tt_reg):
-        report["match"] = {
-            "is_match": True,
-            "status": "PERFECT",
-            "message": f"Hoàn toàn trùng khớp 100%: Mục tiêu ({target_country}) ⟷ IP ({api_cc}) ⟷ TikTok ({tt_reg or api_cc})"
-        }
-    elif api_cc:
-        report["match"] = {
-            "is_match": False,
-            "status": "MISMATCH",
-            "message": f"Lệch vùng: Mục tiêu ({target_country}) ≠ IP thực tế ({api_cc})"
-        }
-    else:
-        report["match"] = {
-            "is_match": False,
-            "status": "UNKNOWN",
-            "message": "Không thể kết nối qua WireGuard"
-        }
-
-    report["ip"] = report["api"].get("ip") or "N/A"
-    report["time_ms"] = report["api"].get("latency_ms") or 0
-    return report
+        report["ip"] = report["api"].get("ip") or "N/A"
+        report["time_ms"] = report["api"].get("latency_ms") or 0
+        return report
+    finally:
+        stop_dynamic_nord_tunnel(hostname)

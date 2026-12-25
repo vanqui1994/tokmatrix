@@ -50,8 +50,16 @@ LANGUAGE_TAGS: Dict[str, List[str]] = {
 }
 
 
-def hashtags_for(niche_id: str, language: str) -> str:
-    tags = NICHE_TAGS.get(niche_id, [])[:3] + LANGUAGE_TAGS.get(language, ["#fyp"]) + ["#fyp"]
+def hashtags_for(niche_id: str, language: str, extra_tags: List[str] | None = None) -> str:
+    clean_extra: List[str] = []
+    for t in (extra_tags or []):
+        tag = str(t or "").strip()
+        if not tag.startswith("#") or len(tag) < 3:
+            continue
+        if language != "vi" and safety.has_vietnamese(tag):
+            continue
+        clean_extra.append(tag)
+    tags = clean_extra[:2] + NICHE_TAGS.get(niche_id, [])[:3] + LANGUAGE_TAGS.get(language, ["#fyp"]) + ["#fyp"]
     return " ".join(dict.fromkeys(tags))[:300]
 
 
@@ -64,10 +72,11 @@ def _title(slug: str) -> str:
 
 def build_caption(slug: str, niche_id: str, language: str) -> Tuple[str, str]:
     """(caption, hashtags) — không bao giờ rỗng cả hai; không để chữ tiếng Việt lọt sang acc nước ngoài."""
-    caption = (publish_flow._kit_caption(slug).get("caption") or "").strip()
+    kit = publish_flow._kit_caption(slug) or {}
+    caption = (kit.get("caption") or "").strip()
     if not caption or (language != "vi" and safety.has_vietnamese(caption)):
         caption = _title(slug)
-    hashtags = hashtags_for(niche_id, language)
+    hashtags = hashtags_for(niche_id, language, extra_tags=kit.get("topic_tags"))
     limit = MAX_CAPTION - len(hashtags) - 1
     if len(caption) > limit:
         caption = caption[: limit - 1].rstrip() + "…"

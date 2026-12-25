@@ -32,6 +32,20 @@
     return list.sort(sorts[p.sort] || sorts.new);
   }
 
+  const PAGE_SIZE = 60;
+
+  function itemHtml(v, ctx, qs) {
+    const poster = v.hasPoster === false
+      ? `<span class="st-poster-empty" aria-hidden="true">${meta(v.type)[0]}</span>`
+      : `<img src="/api/compare-videos/video/${encodeURIComponent(v.slug)}/poster" width="72" height="128" alt="" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">`;
+    return `<a class="st-item ${v.slug === ctx.sub ? 'active' : ''}" href="#/studio/${encodeURIComponent(v.slug)}/${ctx.rest[0] || 'preview'}${qs}">
+        ${poster}
+        <span class="flex-grow-1 min-w-0 d-flex flex-column"><span class="st-item-title">${esc(v.title)}</span>
+          <span class="st-item-meta">${meta(v.type)[0]} ${esc(meta(v.type)[1])}</span>
+          <span class="st-item-meta">${(MARKET[v.lang] || ['🌐'])[0]} ${esc((MARKET[v.lang] || [0, v.lang || '—'])[1])} · ${fmt.dur(v.duration)}${v.createdAt ? ` · ${esc(String(v.createdAt).slice(0, 10))}` : ''}</span>
+          <span class="d-flex flex-wrap gap-1 mt-auto pt-1">${v.hasRender ? '<span class="badge text-bg-success">Đã render</span>' : '<span class="badge text-bg-warning">Chưa render</span>'}${v.imagesPending ? `<span class="badge text-bg-danger">${v.imagesPending} ảnh chờ</span>` : ''}</span></span></a>`;
+  }
+
   // Thanh lọc ngang trên cùng ([data-bar]) + thư viện cao hết màn hình bên trái ([data-side]). `root` chứa cả hai.
   function sidebar(root, ctx, vids) {
     const bar = root.querySelector('[data-bar]'), el = root.querySelector('[data-side]');
@@ -41,6 +55,10 @@
     const styles = [...new Set(vids.map((v) => v.type))].filter(Boolean);
     const link = (patch) => { const q = new URLSearchParams({ ...p, ...patch }); [...q.keys()].forEach((k) => !q.get(k) && q.delete(k)); return `#/studio${ctx.sub ? '/' + encodeURIComponent(ctx.sub) + (ctx.rest[0] ? '/' + ctx.rest[0] : '') : ''}${q.toString() ? '?' + q : ''}`; };
     const list = filterList(vids, p);
+    const qs = location.hash.includes('?') ? '?' + location.hash.split('?')[1] : '';
+    const activeIdx = ctx.sub ? list.findIndex((v) => v.slug === ctx.sub) : -1;
+    let shown = Math.min(list.length, Math.max(PAGE_SIZE, activeIdx >= 0 ? activeIdx + 20 : PAGE_SIZE));
+
     bar.innerHTML = `<div class="card st-bar mb-0"><div class="card-body p-2 vstack gap-2">
       <div class="d-flex flex-wrap align-items-center gap-2">
         <div class="input-group input-group-sm st-search"><span class="input-group-text"><i class="bi bi-search"></i></span><input type="search" class="form-control" placeholder="Tìm tiêu đề hoặc slug…" value="${esc(p.q || '')}" data-q></div>
@@ -48,6 +66,7 @@
         <select class="form-select form-select-sm w-auto" data-rendered><option value="">Mọi trạng thái</option><option value="1" ${p.rendered === '1' ? 'selected' : ''}>Đã render</option><option value="0" ${p.rendered === '0' ? 'selected' : ''}>Chưa render</option></select>
         <span class="badge text-bg-secondary">${list.length}/${vids.length} video · ${fmt.dur(vids.reduce((a, v) => a + (v.duration || 0), 0))}</span>
         <div class="ms-auto d-flex flex-wrap gap-2">
+          <a class="btn btn-sm btn-outline-success" href="#/matrix-log" title="Màn hình Log Ma Trận SLL"><i class="bi bi-terminal-fill me-1"></i>Log Ma Trận</a>
           <a class="btn btn-sm btn-outline-secondary ${ctx.sub === '__template' ? 'active' : ''}" href="#/studio/__template" title="Nhịp thời gian chuẩn của từng thể loại"><i class="bi bi-layout-text-window-reverse me-1"></i>Bố cục chuẩn</a>
           <button class="btn btn-sm btn-outline-secondary" data-action="gen"><i class="bi bi-lightning me-1"></i>Tạo tự động</button>
           <button class="btn btn-sm btn-outline-secondary" data-action="matrix" title="Tạo một mẻ video theo Channel DNA"><i class="bi bi-diagram-3 me-1"></i>Matrix batch</button>
@@ -57,12 +76,16 @@
     </div></div>`;
     el.innerHTML = `<div class="card st-lib mb-0"><div class="card-header py-2"><h3 class="card-title"><i class="bi bi-collection-play me-2"></i>Thư viện</h3>
       <div class="card-tools"><span class="badge text-bg-light border">${list.length} video</span></div></div>
-      <div class="st-list">${list.map((v) => `<a class="st-item ${v.slug === ctx.sub ? 'active' : ''}" href="#/studio/${encodeURIComponent(v.slug)}/${ctx.rest[0] || 'preview'}${location.hash.includes('?') ? '?' + location.hash.split('?')[1] : ''}">
-        <img src="/api/compare-videos/video/${encodeURIComponent(v.slug)}/poster" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
-        <span class="flex-grow-1 min-w-0 d-flex flex-column"><span class="st-item-title">${esc(v.title)}</span>
-          <span class="st-item-meta">${meta(v.type)[0]} ${esc(meta(v.type)[1])}</span>
-          <span class="st-item-meta">${(MARKET[v.lang] || ['🌐'])[0]} ${esc((MARKET[v.lang] || [0, v.lang || '—'])[1])} · ${fmt.dur(v.duration)}${v.createdAt ? ` · ${esc(String(v.createdAt).slice(0, 10))}` : ''}</span>
-          <span class="d-flex flex-wrap gap-1 mt-auto pt-1">${v.hasRender ? '<span class="badge text-bg-success">Đã render</span>' : '<span class="badge text-bg-warning">Chưa render</span>'}${v.imagesPending ? `<span class="badge text-bg-danger">${v.imagesPending} ảnh chờ</span>` : ''}</span></span></a>`).join('') || `<div class="p-3">${empty('Không có video khớp bộ lọc')}</div>`}</div></div>`;
+      <div class="st-list">${list.slice(0, shown).map((v) => itemHtml(v, ctx, qs)).join('') || `<div class="p-3">${empty('Không có video khớp bộ lọc')}</div>`}</div></div>`;
+    const listEl = el.querySelector('.st-list');
+    if (listEl && shown < list.length) {
+      listEl.addEventListener('scroll', () => {
+        if (shown >= list.length || listEl.scrollTop + listEl.clientHeight < listEl.scrollHeight - 300) return;
+        const next = Math.min(list.length, shown + PAGE_SIZE);
+        listEl.insertAdjacentHTML('beforeend', list.slice(shown, next).map((v) => itemHtml(v, ctx, qs)).join(''));
+        shown = next;
+      }, { passive: true });
+    }
     const redraw = () => sidebar(root, ctx, vids);
     bar.querySelector('[data-q]').addEventListener('input', (e) => { clearTimeout(sidebar.t); sidebar.t = setTimeout(() => { ctx.setParams({ q: e.target.value.trim() }); redraw(); const i = bar.querySelector('[data-q]'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 250); });
     bar.querySelector('[data-sort]').addEventListener('change', (e) => { ctx.setParams({ sort: e.target.value }); redraw(); });
@@ -348,10 +371,27 @@
     desc: 'Compare Studio / Matrix: xem trước, sửa kịch bản, đổi ảnh, render, xếp lịch đăng',
     async render(ctx) {
       ctx.el.innerHTML = '<div class="mb-3" data-bar></div><div class="row g-3"><div class="col-xxl-4 col-xl-5 col-lg-5" data-side></div><div class="col-xxl-8 col-xl-7 col-lg-7" data-main></div></div>';
-      const fresh = cache.at && Date.now() - cache.at < 60000 && !ctx.params.reload;
-      const vids = fresh ? cache.vids : (cache.vids = await api.get('/api/videos'), cache.at = Date.now(), cache.vids);
       const main = ctx.el.querySelector('[data-main]');
-      sidebar(ctx.el, ctx, vids);
+      main.innerHTML = App.spinner();
+      const fresh = cache.at && Date.now() - cache.at < 60000 && !ctx.params.reload;
+      const loadVids = fresh
+        ? Promise.resolve(cache.vids)
+        : api.get('/api/videos').then((v) => { cache.vids = v; cache.at = Date.now(); return v; });
+      const initialDetail = ctx.sub && ctx.sub !== '__template'
+        ? detail(main, ctx, ctx.sub).catch((e) => { main.innerHTML = `<div class="alert alert-danger">Không tải được video ${esc(ctx.sub)}: ${esc(e.message)}</div>`; })
+        : null;
+      const vids = await loadVids;
+      if (ctx.sub === '__template') {
+        sidebar(ctx.el, ctx, vids);
+      } else {
+        const slug = ctx.sub || (filterList(vids, ctx.params)[0] || {}).slug;
+        if (!ctx.sub && slug) {
+          history.replaceState(null, '', `#/studio/${encodeURIComponent(slug)}/preview${location.hash.includes('?') ? '?' + location.hash.split('?')[1] : ''}`);
+          ctx.sub = slug;
+          ctx.rest = ['preview'];
+        }
+        sidebar(ctx.el, ctx, vids);
+      }
       bindActions(ctx.el.querySelector('[data-bar]'), {
         'new-ai': () => window.LegacyStudio.openNew(),
         matrix: () => window.LegacyStudio.openMatrix(),
@@ -373,11 +413,10 @@
         bindActions(main, { zones: () => window.LegacyStudio.openLayout() });
         return;
       }
-      const slug = ctx.sub || (filterList(vids, ctx.params)[0] || {}).slug;
-      if (!slug) { main.innerHTML = empty('Chưa có video nào'); return; }
-      if (!ctx.sub) { history.replaceState(null, '', `#/studio/${encodeURIComponent(slug)}/preview${location.hash.includes('?') ? '?' + location.hash.split('?')[1] : ''}`); ctx.sub = slug; ctx.rest = ['preview']; sidebar(ctx.el, ctx, vids); }
-      try { await detail(main, ctx, slug); }
-      catch (e) { main.innerHTML = `<div class="alert alert-danger">Không tải được video ${esc(slug)}: ${esc(e.message)}</div>`; }
+      if (!ctx.sub) { main.innerHTML = empty('Chưa có video nào'); return; }
+      if (initialDetail) { await initialDetail; return; }
+      try { await detail(main, ctx, ctx.sub); }
+      catch (e) { main.innerHTML = `<div class="alert alert-danger">Không tải được video ${esc(ctx.sub)}: ${esc(e.message)}</div>`; }
     },
   });
 })();

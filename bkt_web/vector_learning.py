@@ -68,13 +68,15 @@ def items(status: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 def claim_next(max_attempts: int = 3) -> Optional[Dict[str, Any]]:
+    now = int(time.time())
     with _conn() as c:
         c.execute("BEGIN IMMEDIATE")
+        c.execute("UPDATE learn_items SET status='pending' WHERE status='generating' AND updated<?", (now - 300,))
         row = c.execute("SELECT name FROM learn_items WHERE status='pending' AND attempts<? ORDER BY seen DESC, created ASC LIMIT 1",
                         (max_attempts,)).fetchone()
         if not row:
             return None
-        c.execute("UPDATE learn_items SET status='generating', attempts=attempts+1, updated=? WHERE name=?", (int(time.time()), row["name"]))
+        c.execute("UPDATE learn_items SET status='generating', attempts=attempts+1, updated=? WHERE name=?", (now, row["name"]))
     return next(i for i in items() if i["name"] == row["name"])
 
 

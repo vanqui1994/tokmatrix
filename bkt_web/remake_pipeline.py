@@ -416,6 +416,8 @@ def analyze_story_with_ai(
             log(f"AI phân tích không dùng được ({last_error}) — chuyển sang suy luận từ khoá", 44)
         return None
 
+    if not isinstance(parsed, dict):
+        return None
     characters = parsed.get("characters") or []
     lines = parsed.get("lines") or []
     if not characters or not lines:
@@ -576,6 +578,8 @@ class RemakePipeline:
         if not video_stream:
             raise ValueError("File nguồn không có video stream")
         audio_stream = next((s for s in probe_data.get("streams", []) if s.get("codec_type") == "audio"), None)
+        if not audio_stream:
+            raise ValueError("File nguồn không có audio stream — không remake được (cần giọng để phiên âm)")
 
         fmt = probe_data.get("format", {})
         duration = float(fmt.get("duration") or video_stream.get("duration") or 0)

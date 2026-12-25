@@ -229,5 +229,146 @@ class AiLabelPolicyTest(unittest.TestCase):
             os.environ.pop("TOKMATRIX_TIKTOK_AI_LABEL", None)
             self.assertEqual(ai_label_mode(), "off")
 
+
+class FileInputAndDetachedFrameTest(unittest.TestCase):
+    def test_hidden_file_input_is_found_immediately_without_visible_timeout(self):
+        from playwright.async_api import async_playwright
+        from bkt_web.tiktok_publisher import _find_file_input
+
+        html = (
+            '<div><button data-e2e="select_video_button">動画を選択</button>'
+            '<input id="vid-inp" type="file" accept="video/*" style="display:none"></div>'
+        )
+
+        async def run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(executable_path=os.environ.get("TOKMATRIX_CHROME_PATH") or None)
+                page = await browser.new_page()
+                await page.set_content(html)
+                t0 = asyncio.get_running_loop().time()
+                handle = await _find_file_input(page, lambda *a: None, timeout_ms=5000, reload_on_stall=False)
+                elapsed = asyncio.get_running_loop().time() - t0
+                self.assertIsNotNone(handle)
+                self.assertEqual(await handle.get_attribute("id"), "vid-inp")
+                self.assertLess(elapsed, 2.0)
+                await browser.close()
+
+        asyncio.run(run())
+
+    def test_detached_frame_in_page_frames_is_skipped_without_crashing(self):
+        from bkt_web.tiktok_publisher import _find_file_input, _find_caption_editor
+
+        class DetachedFrame:
+            def is_detached(self):
+                return False  # giả lập frame vừa detach ngay lúc gọi query_selector
+
+            async def query_selector(self, selector):
+                raise RuntimeError("Frame.query_selector: Frame was detached")
+
+        class MarkedDetachedFrame:
+            def is_detached(self):
+                return True
+
+            async def query_selector(self, selector):
+                raise AssertionError("Should not query a frame already marked detached")
+
+        class LiveUploadFrame:
+            def is_detached(self):
+                return False
+
+            async def query_selector(self, selector):
+                if 'input[type="file"]' in selector:
+                    return {"tag": "input", "selector": selector}
+                if "contenteditable" in selector:
+                    return {"tag": "div", "selector": selector}
+                return None
+
+        class FakePage:
+            url = "https://www.tiktok.com/tiktokstudio/upload"
+            frames = [MarkedDetachedFrame(), DetachedFrame(), LiveUploadFrame()]
+
+            async def query_selector(self, selector):
+                return None
+
+            async def wait_for_selector(self, selector, **kwargs):
+                raise TimeoutError("not on main frame")
+
+            async def wait_for_timeout(self, ms):
+                return None
+
+        async def run():
+            page = FakePage()
+            inp = await _find_file_input(page, lambda *a: None, timeout_ms=2000, reload_on_stall=False)
+            self.assertIsNotNone(inp)
+            self.assertEqual(inp["tag"], "input")
+
+            cap = await _find_caption_editor(page, lambda *a: None, timeout_ms=2000)
+            self.assertIsNotNone(cap)
+            self.assertEqual(cap["tag"], "div")
+
+        asyncio.run(run())
+
+    def test_stalled_studio_spinner_reloads_and_recovers_file_input(self):
+        from bkt_web.tiktok_publisher import _find_file_input
+
+        class StalledThenReadyPage:
+            def __init__(self):
+                self.url = "https://www.tiktok.com/tiktokstudio/upload"
+                self.frames = []
+                self.reloaded = False
+
+            async def query_selector(self, selector):
+                if self.reloaded and 'input[type="file"]' in selector:
+                    return {"recovered": True}
+                return None
+
+            async def wait_for_selector(self, selector, **kwargs):
+                await asyncio.sleep(0.05)
+                if not self.reloaded:
+                    raise TimeoutError("still spinning")
+                return {"recovered": True}
+
+            async def goto(self, url, **kwargs):
+                self.reloaded = True
+
+            async def wait_for_timeout(self, ms):
+                await asyncio.sleep(0.01)
+
+        async def run():
+            page = StalledThenReadyPage()
+            logs = []
+            # timeout_ms nhỏ để stall_reload_at kích hoạt nhanh trong test
+            with unittest.mock.patch("bkt_web.tiktok_publisher._dismiss_blocking_modals", return_value=0):
+                # Giả lập loop.time() tăng để kích hoạt nhánh reload_on_stall
+                loop = asyncio.get_running_loop()
+                real_time = loop.time
+                calls = [0]
+
+                def fake_time():
+                    calls[0] += 1
+                    return real_time() + calls[0] * 3.5
+
+                with unittest.mock.patch.object(loop, "time", side_effect=fake_time):
+                    inp = await _find_file_input(page, lambda m, lvl="info": logs.append(m), timeout_ms=16000, reload_on_stall=True)
+            self.assertEqual(inp, {"recovered": True})
+            self.assertTrue(page.reloaded)
+            self.assertTrue(any("làm mới lại trang upload" in m for m in logs))
+
+        import unittest.mock
+        asyncio.run(run())
+
+    def test_post_is_confirmed_recognizes_localized_toasts(self):
+        from bkt_web.tiktok_publisher import _post_is_confirmed
+
+        upload_url = "https://www.tiktok.com/tiktokstudio/upload?from=creator_center"
+        self.assertTrue(_post_is_confirmed(upload_url, "✓ 動画が公開されました\n本当に終了しますか？"))
+        self.assertTrue(_post_is_confirmed(upload_url, "동영상이 게시되었습니다"))
+        self.assertTrue(_post_is_confirmed(upload_url, "Dein Video wurde veröffentlicht"))
+        self.assertTrue(_post_is_confirmed("https://www.tiktok.com/tiktokstudio/content", ""))
+        self.assertFalse(_post_is_confirmed(upload_url, "本当に終了しますか？"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+

@@ -1,5 +1,5 @@
 """
-Bộ chạy kịch bản trên Chrome — port từ ChromeAiVisionRunner của nuoinickbaosam 11.10.14.
+Bộ chạy kịch bản trên Chrome — port từ ChromeAiVisionRunner của SSMATool 11.10.14.
 
 Giữ đúng các quy ước của bản gốc:
   - Toạ độ trong bước và toạ độ AI trả về đều theo thang TỈ LỆ 0-1000, quy đổi
@@ -193,8 +193,10 @@ async def _run_ai_goal(
                 emit(f"Nhấn toạ độ ({px},{py}) - {action.reason}")
         elif verb == "text":
             await page.keyboard.type(action.text)
-            history.append(f'text "{action.text}"')
-            emit(f'Gõ "{action.text}" - {action.reason}')
+            _secret = any(k in (action.reason or "").lower() for k in ("pass", "mật khẩu", "2fa", "otp", "secret", "code", "token"))
+            _disp = "***" if _secret else action.text
+            history.append(f'text "{_disp}"')
+            emit(f'Gõ "{_disp}" - {action.reason}')
         elif verb == "keyevent":
             await page.keyboard.press(action.text or "Enter")
             history.append(f"keyevent {action.text}")
@@ -267,7 +269,8 @@ async def run_flow(
                     await _clear_input(page)
                 value = substitute(step.text, variables)
                 await page.keyboard.type(value)
-                emit(index, step.type.value, f'Gõ "{value}"')
+                _secret = any(k in (step.text or "").lower() for k in ("password", "pass", "2fa", "secret", "otp", "token", "cookie"))
+                emit(index, step.type.value, 'Gõ "***"' if _secret else f'Gõ "{value}"')
 
             elif step.type == AiVisionStepType.GOTO:
                 url = substitute(step.url or step.text, variables)

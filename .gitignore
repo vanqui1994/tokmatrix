@@ -94,3 +94,16 @@ bkt_web/storage/muse_films/
 bkt_web/storage/source_remakes/
 bkt_web/storage/vector_learned/
 bkt_web/storage/vector_learning.db
+
+# VPS-only secrets/data (sync 2026-12-25)
+bkt_web/.nord_*
+bkt_web/.pia_creds
+bkt_web/.secret_key
+*.sql
+*.pyce
+._*
+/None
+/last_location/
+bkt_web/static/channel_avatars/
+/contact_sheets/
+/flas/

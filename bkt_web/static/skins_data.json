@@ -1,10 +1,10 @@
 {
- "generated_at": "2026-10-07T15:35:29.512Z",
+ "generated_at": "2026-10-14T04:36:02.236Z",
  "totals": {
   "engines": 11,
   "variants": 92,
   "compositions": 196,
-  "variants_in_use": 87
+  "variants_in_use": 90
  },
  "engines": [
   {
@@ -615,7 +615,7 @@
   },
   {
    "engine": "folklore",
-   "channels": 10,
+   "channels": 16,
    "variants": [
     {
      "id": "folklore/european-grimoire",
@@ -626,7 +626,7 @@
      "compositions": [
       {
        "id": "open_book",
-       "describe": "Sách phép mở hai trang dưới ánh nến: tranh minh hoạ khung khắc ở trang trái + số folio La Mã đỏ; lời đọc mực nâu ở trang phải",
+       "describe": "Sách phép mở hai trang dưới ánh nến: tranh minh hoạ khung khắc trải ngang hai trang ở nửa trên; dưới tranh số folio La Mã đỏ ở trang trái, lời đọc mực nâu ở trang phải",
        "axes": {
         "composition": "notebook_page",
         "textPlacement": "right_column"
@@ -711,7 +711,9 @@
         "textPlacement": "vertical_side"
        },
        "thumb": "skins/folklore__japanese-yokai-scroll__emaki.jpg",
-       "accounts": []
+       "accounts": [
+        "de lost_civilizations_05"
+       ]
       },
       {
        "id": "kakejiku",
@@ -722,12 +724,14 @@
         "background": "wood_paper"
        },
        "thumb": "skins/folklore__japanese-yokai-scroll__kakejiku.jpg",
-       "accounts": []
+       "accounts": [
+        "en folklore_legends_07"
+       ]
       }
      ],
      "usage": {
-      "de": 0,
-      "en": 0,
+      "de": 1,
+      "en": 1,
       "ko": 0,
       "ja": 0
      }
@@ -747,7 +751,9 @@
         "textPlacement": "center"
        },
        "thumb": "skins/folklore__korean-gwishin__hanji_door.jpg",
-       "accounts": []
+       "accounts": [
+        "en folklore_legends_04"
+       ]
       },
       {
        "id": "moon_window",
@@ -758,12 +764,14 @@
         "background": "darkness"
        },
        "thumb": "skins/folklore__korean-gwishin__moon_window.jpg",
-       "accounts": []
+       "accounts": [
+        "en folklore_legends_02"
+       ]
       }
      ],
      "usage": {
       "de": 0,
-      "en": 0,
+      "en": 2,
       "ko": 0,
       "ja": 0
      }
@@ -867,7 +875,7 @@
       },
       {
        "id": "three_card_spread",
-       "describe": "Trải ba lá: quá khứ / hiện tại / tương lai — lá giữa là ảnh cảnh này, hai lá bên là cảnh trước/sau; nhãn vị trí dưới mỗi lá; lời đọc trên dải lụa đỏ",
+       "describe": "Trải ba lá: quá khứ / hiện tại / tương lai — lá giữa lớn là ảnh cảnh này, hai lá bên (cảnh trước/sau) nhỏ hơn nằm lấp sau mép lá giữa; nhãn vị trí trên hai lá bên và dưới lá giữa; lời đọc trên dải lụa đỏ",
        "axes": {
         "composition": "grid",
         "textPlacement": "bottom"
@@ -900,7 +908,9 @@
         "textPlacement": "top"
        },
        "thumb": "skins/folklore__vn-original__night_stage.jpg",
-       "accounts": []
+       "accounts": [
+        "en folklore_legends_08"
+       ]
       },
       {
        "id": "altar_niche",
@@ -910,12 +920,14 @@
         "textPlacement": "bottom"
        },
        "thumb": "skins/folklore__vn-original__altar_niche.jpg",
-       "accounts": []
+       "accounts": [
+        "en folklore_legends_03"
+       ]
       }
      ],
      "usage": {
       "de": 0,
-      "en": 0,
+      "en": 2,
       "ko": 0,
       "ja": 0
      }
@@ -984,7 +996,7 @@
   },
   {
    "engine": "mystery",
-   "channels": 21,
+   "channels": 20,
    "variants": [
     {
      "id": "mystery/case-file",
@@ -1322,9 +1334,7 @@
         "textPlacement": "bottom"
        },
        "thumb": "skins/mystery__reference-dossier__hero_evidence.jpg",
-       "accounts": [
-        "en folklore_legends_02"
-       ]
+       "accounts": []
       },
       {
        "id": "evidence_strip",
@@ -1342,7 +1352,7 @@
      ],
      "usage": {
       "de": 1,
-      "en": 1,
+      "en": 0,
       "ko": 0,
       "ja": 0
      }
@@ -1402,7 +1412,7 @@
        },
        "thumb": "skins/mystery__ufo-radar__radar_scope.jpg",
        "accounts": [
-        "en folklore_legends_07"
+        "ko ocean_mysteries_11"
        ]
       },
       {
@@ -1420,8 +1430,8 @@
      ],
      "usage": {
       "de": 1,
-      "en": 1,
-      "ko": 0,
+      "en": 0,
+      "ko": 1,
       "ja": 0
      }
     }
@@ -1429,7 +1439,7 @@
   },
   {
    "engine": "newspaper",
-   "channels": 19,
+   "channels": 17,
    "variants": [
     {
      "id": "newspaper/court-sketch",
@@ -1617,9 +1627,7 @@
         "textPlacement": "bottom"
        },
        "thumb": "skins/newspaper__police-gazette__medallion.jpg",
-       "accounts": [
-        "en folklore_legends_08"
-       ]
+       "accounts": []
       },
       {
        "id": "oval_row",
@@ -1636,7 +1644,7 @@
      ],
      "usage": {
       "de": 1,
-      "en": 1,
+      "en": 0,
       "ko": 0,
       "ja": 0
      }
@@ -1734,9 +1742,7 @@
         "textPlacement": "right_column"
        },
        "thumb": "skins/newspaper__victorian-broadsheet__columns_page.jpg",
-       "accounts": [
-        "en folklore_legends_04"
-       ]
+       "accounts": []
       },
       {
        "id": "fold_story",
@@ -1753,7 +1759,7 @@
      ],
      "usage": {
       "de": 1,
-      "en": 1,
+      "en": 0,
       "ko": 0,
       "ja": 0
      }
@@ -1801,7 +1807,7 @@
   },
   {
    "engine": "science",
-   "channels": 39,
+   "channels": 38,
    "variants": [
     {
      "id": "science/doc-reel",
@@ -2284,7 +2290,7 @@
        },
        "thumb": "skins/science__quiz-show__three_answers.jpg",
        "accounts": [
-        "de lost_civilizations_05"
+        "en philosophy_paradox_04"
        ]
       },
       {
@@ -2301,8 +2307,8 @@
       }
      ],
      "usage": {
-      "de": 2,
-      "en": 0,
+      "de": 1,
+      "en": 1,
       "ko": 0,
       "ja": 0
      }
@@ -3023,7 +3029,7 @@
        },
        "thumb": "skins/tierlist__ranking-board__rows_board.jpg",
        "accounts": [
-        "en folklore_legends_03"
+        "en military_arsenal_08"
        ]
       },
       {
@@ -3273,7 +3279,7 @@
      "compositions": [
       {
        "id": "route_map",
-       "describe": "Bản đồ phẳng toàn màn; đường chấm đỏ zig-zag dọc nối 6 ghim số, tự vẽ xuống tới ghim của cảnh, vòng xanh nhảy theo ghim; thẻ ảnh bo góc nằm cạnh ghim hiện tại (đổi bên theo ghim); lời đọc thẻ trắng dưới",
+       "describe": "Bản đồ phẳng toàn màn; đường chấm đỏ zig-zag dọc trong dải bên trái nối các ghim số, tự vẽ xuống tới ghim của cảnh, vòng xanh nhảy theo ghim; thẻ ảnh bo góc lớn chiếm phần phải bản đồ; lời đọc thẻ trắng dưới, la bàn góc phải",
        "axes": {
         "composition": "map_full",
         "textPlacement": "bottom"
@@ -3480,7 +3486,7 @@
       },
       {
        "id": "cutup_grid",
-       "describe": "Tiêu đề chữ cắt báo; lưới 2×2 ảnh photocopy (cảnh hiện tại viền đỏ + 3 cảnh khác); lời đọc trên dải đen chữ trắng cắt ngang giữa lưới",
+       "describe": "Tiêu đề chữ cắt báo; lưới ảnh photocopy: ô lớn trên là cảnh hiện tại viền đỏ, hàng 3 ô nhỏ dưới là cảnh khác; lời đọc trên dải đen chữ trắng cắt ngang giữa ô lớn và hàng ô nhỏ",
        "axes": {
         "composition": "grid",
         "textPlacement": "center"
@@ -3502,7 +3508,7 @@
   },
   {
    "engine": "wildlife",
-   "channels": 18,
+   "channels": 16,
    "variants": [
     {
      "id": "wildlife/deep-ocean",
@@ -3532,14 +3538,14 @@
        },
        "thumb": "skins/wildlife__deep-ocean__sub_capsule.jpg",
        "accounts": [
-        "en military_arsenal_08"
+        "ko ocean_mysteries_12"
        ]
       }
      ],
      "usage": {
       "de": 0,
-      "en": 2,
-      "ko": 0,
+      "en": 1,
+      "ko": 1,
       "ja": 0
      }
     },
@@ -3603,7 +3609,7 @@
       },
       {
        "id": "slide_bench",
-       "describe": "Lời đọc giấy đánh máy phía trên; thị kính tròn bên trái + thước µm dọc; thẻ số đo tối màu bên phải (số lớn, thanh); nhãn lam kính mờ dài dưới cùng với tên/Latin/IUCN/phân bố",
+       "describe": "Lời đọc giấy đánh máy phía trên; thị kính tròn lớn lệch trái + thước µm dọc bên phải; dưới cùng: nhãn lam kính mờ (số lam + tên/Latin/IUCN/phân bố) cạnh thẻ số đo tối màu (dòng số + thanh)",
        "axes": {
         "composition": "split_horizontal",
         "textPlacement": "top"

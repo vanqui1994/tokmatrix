@@ -5,7 +5,6 @@
         <div class="fv-toolbar">
           <div class="fv-toolbar-left">
             <div class="fv-tabs" role="tablist" aria-label="Chọn luồng">
-              <button type="button" class="fv-tab" data-flow="autopilot">Autopilot</button>
               <button type="button" class="fv-tab active" data-flow="publish">Đăng TikTok</button>
               <button type="button" class="fv-tab" data-flow="scripts">Script Queue</button>
             </div>
@@ -45,11 +44,11 @@
         </div>
       </div>
     </div>`;
-  const FLOWS = ['autopilot', 'publish', 'scripts'];
+  const FLOWS = ['publish', 'scripts'];
 
   App.page({
     id: 'flow', group: 'publish', title: 'Sơ đồ luồng', icon: 'diagram-3',
-    desc: 'Từng bước của Autopilot, Đăng TikTok và Script Queue theo thời gian thực',
+    desc: 'Từng bước của Đăng TikTok và Script Queue theo thời gian thực',
     render(ctx) {
       ctx.el.innerHTML = `<div id="pane-flow">${SHELL}</div>`;
       window.onFlowViewChange = (flow, hours) => {

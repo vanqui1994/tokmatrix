@@ -91,7 +91,7 @@ def phash(gray: np.ndarray) -> int:
 
 
 def hamming(a: int, b: int) -> int:
-    return bin(a ^ b).count("1")
+    return (a ^ b).bit_count()
 
 
 def _probe_duration(path: Path) -> float:
@@ -224,16 +224,35 @@ def save(conn: sqlite3.Connection, fp: Dict[str, Any]) -> None:
     conn.commit()
 
 
+_FP_ROW_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+
 def load(conn: sqlite3.Connection, slugs: Optional[Iterable[str]] = None) -> Dict[str, Dict[str, Any]]:
-    rows = conn.execute("SELECT video_slug,engine,lang,duration,frames,mean_frame,audio,bgm_md5,voice FROM fingerprints").fetchall()
     wanted = set(slugs) if slugs is not None else None
+    if wanted is not None and len(wanted) == 0:
+        return {}
+    if wanted is not None and len(wanted) <= 100:
+        marks = ",".join("?" for _ in wanted)
+        rows = conn.execute(
+            f"SELECT video_slug,engine,lang,duration,frames,mean_frame,audio,bgm_md5,voice FROM fingerprints WHERE video_slug IN ({marks})",
+            tuple(wanted),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT video_slug,engine,lang,duration,frames,mean_frame,audio,bgm_md5,voice FROM fingerprints").fetchall()
     out = {}
     for slug, engine, lang, duration, frames, mean, audio, bgm, voice in rows:
         if wanted is not None and slug not in wanted:
             continue
-        out[slug] = {"video_slug": slug, "engine": engine, "lang": lang, "duration": duration,
-                     "frames": [int(h, 16) for h in json.loads(frames)], "mean_frame": int(mean, 16),
-                     "audio": np.frombuffer(audio or b"", dtype=np.uint32), "bgm_md5": bgm, "voice": voice}
+        cache_key = (slug, engine, lang, duration, frames, mean, bgm, voice, audio)
+        cached = _FP_ROW_CACHE.get(cache_key)
+        if cached is None:
+            cached = {"video_slug": slug, "engine": engine, "lang": lang, "duration": duration,
+                      "frames": [int(h, 16) for h in json.loads(frames)], "mean_frame": int(mean, 16),
+                      "audio": np.frombuffer(audio or b"", dtype=np.uint32), "bgm_md5": bgm, "voice": voice}
+            if len(_FP_ROW_CACHE) > 2000:
+                _FP_ROW_CACHE.clear()
+            _FP_ROW_CACHE[cache_key] = cached
+        out[slug] = cached
     return out
 
 

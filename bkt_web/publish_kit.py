@@ -67,6 +67,82 @@ COMPARE_TEMPLATE = {
 }
 TITLE_LABELS = {"hook": "Câu mở gây tò mò", "direct": "Tiêu đề thẳng", "question": "Dạng câu hỏi"}
 
+# Câu hỏi CTA cuối caption kích thích bình luận/tranh luận (tăng trọng số thuật toán TikTok FYP).
+COMPARE_CTA_TEMPLATE: Dict[str, str] = {
+    "vi": "Theo bạn {left} hay {right} vượt trội hơn? Để lại ý kiến bên dưới nhé! 👇",
+    "en": "Team {left} or Team {right}? Drop your pick in the comments! 👇",
+    "de": "Team {left} oder Team {right}? Schreib deine Meinung in die Kommentare! 👇",
+    "fr": "Team {left} ou Team {right} ? Donnez votre avis en commentaire ! 👇",
+    "ja": "{left}と{right}、あなたはどっち派？コメントで教えて！👇",
+    "ko": "{left} vs {right}, 여러분의 선택은? 댓글로 알려주세요! 👇",
+}
+
+CTA_BY_KIND: Dict[str, Dict[str, str]] = {
+    "compare": {
+        "vi": "Bạn chọn bên nào? Bình luận ngay bên dưới nhé! 👇",
+        "en": "Which side wins for you? Tell us in the comments! 👇",
+        "de": "Welche Seite gewinnt für dich? Schreib es in die Kommentare! 👇",
+        "fr": "Quel camp choisissez-vous ? Dites-le en commentaire ! 👇",
+        "ja": "あなたはどちらを選びますか？コメントで教えて！👇",
+        "ko": "여러분은 어느 쪽인가요? 댓글로 남겨주세요! 👇",
+    },
+    "survival": {
+        "vi": "Nếu rơi vào tình huống này, bạn sẽ làm gì đầu tiên? 👇",
+        "en": "Would you survive this? What would be your first move? 👇",
+        "de": "Würdest du das überleben? Was wäre dein erster Schritt? 👇",
+        "fr": "Survivriez-vous à ça ? Que feriez-vous en premier ? 👇",
+        "ja": "あなたなら生き残れる？最初に何をするかコメントで教えて！👇",
+        "ko": "여러분이라면 살아남을 수 있을까요? 댓글로 알려주세요! 👇",
+    },
+    "tierlist": {
+        "vi": "Bạn có đồng ý với bảng xếp hạng này không? Ai xứng đáng hạng S? 👇",
+        "en": "Do you agree with this ranking, or what belongs in S-tier? 👇",
+        "de": "Stimmst du dem Ranking zu oder wer gehört in S-Tier? 👇",
+        "fr": "D'accord avec ce classement ? Qui mérite le rang S ? 👇",
+        "ja": "このランキングに賛成？Sランクは誰だと思いますか？👇",
+        "ko": "이 순위에 동의하시나요? 여러분의 S티어는 무엇인가요? 👇",
+    },
+    "mystery": {
+        "vi": "Theo bạn sự thật đằng sau vụ việc này là gì? 👇",
+        "en": "What do you think really happened here? Share your theory! 👇",
+        "de": "Was glaubst du, ist hier wirklich passiert? Schreib deine Theorie! 👇",
+        "fr": "Selon vous, que s'est-il vraiment passé ? Votre théorie en commentaire ! 👇",
+        "ja": "真相は何だと思いますか？あなたの考察をコメントへ！👇",
+        "ko": "진실은 무엇일까요? 여러분의 추리를 댓글로 남겨주세요! 👇",
+    },
+    "folklore": {
+        "vi": "Nơi bạn sống có truyền thuyết nào tương tự không? Kể nghe với! 👇",
+        "en": "Have you ever heard a legend like this? Tell us below! 👇",
+        "de": "Kennst du eine ähnliche Legende? Erzähl sie in den Kommentaren! 👇",
+        "fr": "Connaissez-vous une légende similaire ? Racontez-la en commentaire ! 👇",
+        "ja": "あなたの地元にも似た言い伝えはありますか？コメントで教えて！👇",
+        "ko": "비슷한 전설이나 괴담을 들어본 적 있나요? 댓글로 들려주세요! 👇",
+    },
+}
+
+DEFAULT_CTA_BY_LANG: Dict[str, str] = {
+    "vi": "Bạn nghĩ sao về điều này? Để lại bình luận bên dưới nhé! 👇",
+    "en": "What do you think about this? Let us know in the comments! 👇",
+    "de": "Was hältst du davon? Schreib es in die Kommentare! 👇",
+    "fr": "Qu'en pensez-vous ? Dites-le-nous en commentaire ! 👇",
+    "ja": "これについてどう思いますか？コメントで教えてください！👇",
+    "ko": "이에 대해 어떻게 생각하시나요? 댓글로 의견을 남겨주세요! 👇",
+}
+
+# Các engine đồ hoạ 2D / bản đồ / bảng dữ liệu / chữ động: KHÔNG phải ảnh/video chân thực giả lập người/sự kiện thật.
+GRAPHIC_2D_ENGINES = {
+    "compare", "chalk", "science", "kinetic", "tierlist", "vox", "newspaper", "vector", "memechart",
+}
+REALISTIC_AI_SOURCES = {"antigravity", "ai", "imagen", "flux", "midjourney"}
+
+_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "what", "why", "how", "who", "when", "where",
+    "into", "over", "under", "between", "about", "most", "more", "real", "true", "story", "facts",
+    "der", "die", "das", "und", "mit", "von", "für", "wie", "warum", "was", "ein", "eine", "dem", "den",
+    "les", "des", "une", "dans", "pour", "avec", "sur", "plus", "comment", "pourquoi",
+    "cua", "nhung", "trong", "ngoai", "giua", "nhu", "the", "nao", "tai", "sao", "khi", "voi", "cac",
+}
+
 
 def _clean(text: Any) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(text or ""))).strip()
@@ -94,6 +170,74 @@ def hashtag(word: str, lang: str) -> str:
         text = text.lower()
     text = re.sub(r"[^\w]", "", text, flags=re.UNICODE).replace("_", "")
     return f"#{text}" if text else ""
+
+
+def _topic_hashtags(title: str, left: str, right: str, lang: str, limit: int = 2) -> List[str]:
+    """Trích 1–2 hashtag từ khoá chủ đề của riêng video để tránh trùng bộ hashtag giữa mọi bài."""
+    out: List[str] = []
+    seen = set()
+    if left and right:
+        for side in (left, right):
+            tag = hashtag(side, lang).lower()
+            if tag and len(tag) >= 4 and tag not in seen:
+                seen.add(tag)
+                out.append(tag)
+        if out:
+            return out[:limit]
+
+    words = re.findall(r"[\w]+", (title or ""), flags=re.UNICODE)
+    for w in words:
+        clean_w = w.strip("_")
+        if len(clean_w) < 4 or clean_w.isdigit():
+            continue
+        tag = hashtag(clean_w, lang).lower()
+        bare = tag.lstrip("#")
+        if not bare or bare in _STOPWORDS or len(bare) < 4 or bare in LANGS:
+            continue
+        if tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def cta_question_for(kind: str, lang: str, left: str = "", right: str = "") -> str:
+    """Câu hỏi kêu gọi bình luận ở cuối caption theo thể loại và ngôn ngữ."""
+    lang_key = lang if lang in LANGS else "en"
+    if kind == "compare" and left and right:
+        tpl = COMPARE_CTA_TEMPLATE.get(lang_key) or COMPARE_CTA_TEMPLATE["en"]
+        return tpl.format(left=left, right=right)
+    by_lang = CTA_BY_KIND.get(kind) or {}
+    return by_lang.get(lang_key) or DEFAULT_CTA_BY_LANG.get(lang_key) or DEFAULT_CTA_BY_LANG["en"]
+
+
+def is_realistic_ai_video(slug: str, kind: Optional[str] = None) -> bool:
+    """Chỉ bật cờ AIGC cho video có hình ảnh/cảnh AI chân thực (mystery, folklore, wildlife, survival).
+
+    Các video đồ hoạ 2D, bản đồ, bảng so sánh, biểu đồ, chữ động (`compare`, `chalk`, `science`,
+    `kinetic`, `tierlist`, `vox`, `newspaper`) là motion graphics nên không cần bật nhãn AIGC.
+    """
+    try:
+        d = cn._video_dir(slug)
+        detected_kind = kind or cn.detect_video_type_for_slug(slug)
+        images_meta = cn.read_json(d / "images.json") or {}
+        items = images_meta.get("items") if isinstance(images_meta, dict) else {}
+        has_realistic_scene_images = False
+        if isinstance(items, dict):
+            for key, item in items.items():
+                if not isinstance(item, dict):
+                    continue
+                src = str(item.get("source") or "").strip().lower()
+                # Sticker cắt nền trong vox/tierlist là icon minh hoạ, không phải cảnh AI chân thực
+                if src in REALISTIC_AI_SOURCES and not str(key).startswith("sticker"):
+                    has_realistic_scene_images = True
+                    break
+        if detected_kind in GRAPHIC_2D_ENGINES and not has_realistic_scene_images:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def _first(*values: Any) -> str:
@@ -150,7 +294,7 @@ def _lang_for(slug: str, meta: Dict[str, Any], spec: Dict[str, Any], detail: Dic
 
 
 async def build_publish_kit(slug: str) -> Dict[str, Any]:
-    """Caption, 3 tiêu đề, mô tả và hashtag cho một video — mọi thể loại, 6 ngôn ngữ."""
+    """Caption, 3 tiêu đề, mô tả, câu hỏi CTA và hashtag cho một video — mọi thể loại, 6 ngôn ngữ."""
     d = cn._video_dir(slug)
     meta = cn.read_json(d / "meta.json") or {}
     spec_raw = cn.read_json(d / "spec.json") or {}
@@ -186,9 +330,8 @@ async def build_publish_kit(slug: str) -> Dict[str, Any]:
         {"type": "question", "label": TITLE_LABELS["question"], "title": _shorten(QUESTION_TEMPLATE[lang].format(title=title), 150)},
     ]
 
-    tags: List[str] = []
-    if kind == "compare" and names["left"]:
-        tags += [hashtag(names["left"], lang).lower(), hashtag(names["right"], lang).lower()]
+    topic_tags = _topic_hashtags(title, names["left"], names["right"], lang, limit=2)
+    tags: List[str] = list(topic_tags)
     tags += [hashtag(t, lang) for t in TYPE_HASHTAGS.get(kind, {}).get(lang, [])]
     tags += [hashtag(t, lang) for t in LANG_HASHTAGS.get(lang, ["fyp"])]
     seen, hashtags = set(), []
@@ -200,9 +343,15 @@ async def build_publish_kit(slug: str) -> Dict[str, Any]:
     hashtag_string = " ".join(hashtags)
 
     body_lines = [l for l in lines if l and l != hook][:2]
-    description = _shorten(" ".join(body_lines), 300)
+    description = _shorten(" ".join(body_lines), 260)
+    cta_question = cta_question_for(kind, lang, names["left"], names["right"])
     budget = MAX_CAPTION - len(hashtag_string) - 1  # publisher ghép "caption hashtags"
-    caption = titles[0]["title"] + (f"\n\n{description}" if description else "")
+    parts = [titles[0]["title"]]
+    if description:
+        parts.append(description)
+    if cta_question and cta_question.lower() not in " ".join(parts).lower():
+        parts.append(cta_question)
+    caption = "\n\n".join(parts)
     if len(caption) > budget:
         caption = _shorten(caption, budget)
 
@@ -215,11 +364,12 @@ async def build_publish_kit(slug: str) -> Dict[str, Any]:
         "labelRight": names["right"],
         "titles": titles,
         "description": description,
+        "ctaQuestion": cta_question,
         "caption": caption,
         "hashtags": hashtags,
+        "topicHashtags": topic_tags,
         "hashtagString": hashtag_string,
-        # Mọi thể loại đều dùng giọng TTS (và nhiều thể loại dùng ảnh AI) → khai báo AI.
-        "aiGenerated": True,
+        "aiGenerated": is_realistic_ai_video(slug, kind),
         "rootDuration": detail.get("duration"),
         "chapters": [],
     }

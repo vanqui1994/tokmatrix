@@ -1,5 +1,5 @@
 """
-AI Vision — port 1:1 từ testTuongTacWPF.Automation của nuoinickbaosam 11.10.14.
+AI Vision — port 1:1 từ testTuongTacWPF.Automation của SSMATool 11.10.14.
 
 Gồm ba phần của bản gốc:
   - AiVisionFlowStep / AiVisionStepType: mô hình một bước trong kịch bản.

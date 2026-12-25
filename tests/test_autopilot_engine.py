@@ -11,7 +11,7 @@ from unittest import mock
 
 from bkt_web import video_fingerprint
 
-from bkt_web.autopilot import cleanup, cycle, engine, housekeeping, planner, proc, publisher, revive, safety, store, topics
+from bkt_web.autopilot import cleanup, cycle, engine, housekeeping, planner, proc, publisher, revive, safety, store, topics, unique_skins
 
 
 class FakeMatrix:
@@ -106,6 +106,8 @@ class AutopilotTestCase(unittest.TestCase):
             mock.patch.object(topics, "GENERATED_DIR", root / "generated-topics"),
             mock.patch.object(topics, "_ask_gemini", side_effect=RuntimeError("no network in tests")),
             mock.patch.dict(topics._failed_until, clear=True),
+            mock.patch.object(unique_skins, "WATCH_FILE", root / "watch.json"),
+            mock.patch.object(unique_skins, "STORAGE", root / "storage"),
         ]
         for module in (publisher, safety, planner, cleanup, revive):
             patches.append(mock.patch.object(module, "matrix_db", self.fake))
@@ -628,6 +630,43 @@ class PlannerTest(AutopilotTestCase):
             self.assertTrue(planner.wait_running(5))
         self.assertEqual({p["status"] for p in store.get_plans_for_date(today)}, {"producing"})
 
+    def test_new_plan_slots_let_several_new_plans_run_beside_resumed_ones(self):
+        today = store.today()
+        olds = []
+        for i in range(4):  # plan cũ đang producing, còn job chờ → luôn được resume trước plan mới
+            pid = store.create_plan(today, f"old{i}", "t", 1)
+            store.update_plan(pid, status="producing", batch_id=f"autopilot-old{i}")
+            olds.append(pid)
+        news = [store.create_plan(today, f"new{i}", "t", 1) for i in range(5)]
+        store.set_config("max_concurrent_batches", "5")
+        planner._last_launch.clear()  # id plan được dùng lại giữa các test; thứ tự phụ thuộc lần chạy gần nhất
+
+        def run(env):
+            gate = threading.Event()
+            with mock.patch.dict("os.environ", env), mock.patch.object(planner, "has_unfinished_jobs", return_value=True), \
+                    mock.patch.object(planner, "trigger_matrix_batch", side_effect=lambda **kw: (gate.wait(5), {})[1]):
+                planner.launch_pending_plans(today=today)
+                running = planner.running_plan_ids()
+                gate.set()
+                self.assertTrue(planner.wait_running(5))
+            return sum(1 for pid in running if pid in news), running
+
+        one, running = run({"TOKMATRIX_AUTOPILOT_NEW_SLOTS": "1"})
+        self.assertEqual(one, 1)  # hành vi cũ: đúng một plan mới
+        self.assertEqual(len(running), 5)
+        for pid in news:  # đưa các plan mới đã chạy về planned để chạy lại phép thử
+            store.update_plan(pid, status="planned", batch_id="")
+        for pid in olds:
+            store.update_plan(pid, status="producing", batch_id=f"autopilot-old{olds.index(pid)}")
+        planner._last_launch.clear()
+        three, running = run({"TOKMATRIX_AUTOPILOT_NEW_SLOTS": "3"})
+        self.assertEqual(three, 3)
+        self.assertEqual(len(running), 5)
+        with mock.patch.dict("os.environ", {"TOKMATRIX_AUTOPILOT_NEW_SLOTS": "99"}):
+            self.assertEqual(planner.new_plan_slots(), 5)  # không vượt max_concurrent_batches
+        with mock.patch.dict("os.environ", {"TOKMATRIX_AUTOPILOT_NEW_SLOTS": "abc"}):
+            self.assertEqual(planner.new_plan_slots(), 1)
+
     def test_launch_order_round_robins_so_old_producing_plans_are_not_starved(self):
         old_a = {"id": 1, "status": "producing"}
         old_b = {"id": 2, "status": "producing"}
@@ -749,6 +788,32 @@ class PlannerTest(AutopilotTestCase):
         self.assertEqual(launched, [starved])
         self.assertLess(first, starved)
 
+    def test_rare_and_unserved_channel_plans_are_not_starved_behind_channel_01(self):
+        today = store.today()
+        store.set_config("max_concurrent_batches", "1")
+        # Yesterday deep_space_01 already ran, while deep_space_13 (compare) never ran
+        old_01 = store.create_plan("2026-09-20", "deep_space", "t0", 1, matrix_channel_id="deep_space_01")
+        store.update_plan(old_01, batch_id="b-01", status="completed", started_at="2026-09-20T10:00:00")
+        p01 = store.create_plan(today, "deep_space", "t1", 1, matrix_channel_id="deep_space_01")
+        p13 = store.create_plan(today, "deep_space", "A vs B", 1, matrix_channel_id="deep_space_13")
+        pfk = store.create_plan(today, "folklore_legends", "t_fk", 1, matrix_channel_id="folklore_legends_08")
+        cfgs = {
+            "deep_space_01": {"niche_id": "deep_space", "config": {"creative": {"variant_id": "kinetic/brutalist"}}},
+            "deep_space_13": {"niche_id": "deep_space", "config": {"creative": {"variant_id": "compare/boxing-ring"}}},
+            "folklore_legends_08": {"niche_id": "folklore_legends", "config": {"creative": {"preferred_engines": ["folklore"], "skins": {"folklore": {"variant_id": "folklore/vn-original"}}}}},
+        }
+        launched = []
+        with mock.patch.object(planner.channels, "load_matrix_channel_configs", return_value=cfgs), \
+             mock.patch.object(planner, "engine_output_counts", return_value={"kinetic": 40, "compare": 0, "folklore": 2}), \
+             mock.patch.object(planner, "_run_in_background", side_effect=lambda plan, halt: launched.append(plan["id"])), \
+             mock.patch.dict(planner._last_launch, {}, clear=True):
+            rarity = planner.plan_rarity([store.get_plan(p01), store.get_plan(p13), store.get_plan(pfk)])
+            self.assertEqual(rarity[p01], planner.NOT_RARE)
+            self.assertEqual(rarity[p13], 0)
+            self.assertEqual(rarity[pfk], 2)
+            planner.launch_pending_plans(today=today)
+        self.assertEqual(launched, [p13])
+
     def test_concurrency_limit(self):
         today = store.today()
         for i in range(5):
@@ -853,6 +918,22 @@ class ChannelPlanTest(AutopilotTestCase):
     def test_subject_words(self):
         self.assertTrue(topics.same_subject("Mantis shrimp punch boils water", ["Why mantis shrimp see colors"]))
         self.assertFalse(topics.same_subject("Pistol shrimp sonic snap", ["Mantis shrimp punch"]))
+
+    def test_inventory_backpressure_skips_full_channels_and_prioritizes_low_inventory(self):
+        today = store.today()
+        store.set_config("max_inventory_per_channel", "5")
+        store.set_config("max_concurrent_batches", "1")
+        with mock.patch.object(planner, "channel_inventory", return_value={"w1": 6, "w2": 3, "w3": 0}):
+            res = planner.ensure_daily_plan(today, respect_plan_hour=False)
+            self.assertEqual(res["skipped_inventory"], ["w1"])
+            plans = store.get_plans_for_date(today)
+            self.assertEqual({p["matrix_channel_id"] for p in plans}, {"w2", "w3"})
+            launched = []
+            with mock.patch.object(planner, "_run_in_background", side_effect=lambda plan, halt: launched.append(plan["matrix_channel_id"])), \
+                 mock.patch.dict(planner._last_launch, {}, clear=True):
+                planner.launch_pending_plans(today=today)
+            # w3 has 0 queued videos vs w2 with 3 queued videos -> w3 launches first
+            self.assertEqual(launched, ["w3"])
 
 
 class PlanMigrationTest(unittest.TestCase):

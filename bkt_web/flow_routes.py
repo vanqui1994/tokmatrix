@@ -42,6 +42,7 @@ MATRIX_STATE_NODE = {
     "SCHEDULED": "scheduled", "PUBLISHED": "scheduled",
     "ANALYTICS_PENDING": "scheduled", "COMPLETED": "scheduled",
     "FAILED": "failed", "DEAD_LETTER": "failed",
+    "CANCELLED": "cancelled",
 }
 MATRIX_STATE_LABEL = {
     "CREATED": "Chờ lập kế hoạch", "PLANNING": "Chờ viết kịch bản", "SCRIPTING": "Chờ QA kịch bản",
@@ -51,6 +52,7 @@ MATRIX_STATE_LABEL = {
     "READY_TO_PUBLISH": "Chờ kiểm tra đăng", "SCHEDULED": "Đã lên lịch",
     "PUBLISHED": "Đã đăng", "ANALYTICS_PENDING": "Chờ thống kê", "COMPLETED": "Hoàn tất",
     "RETRY_WAIT": "Chờ thử lại", "FAILED": "Lỗi", "DEAD_LETTER": "Bỏ (dead letter)",
+    "CANCELLED": "Đã hủy",
 }
 
 
@@ -102,23 +104,18 @@ def _add_item(node: Dict[str, Any], item: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 def _publish_hold_reason(job: Dict[str, Any], min_lead_hours: int, now: int) -> Optional[str]:
-    """Video đã xong đang chờ theo lịch: giữ đăng toàn hệ thống, acc đang ngâm, hoặc chưa đủ min_lead_hours."""
-    try:
-        tiktok_id = autopilot.channels.get_tiktok_for_matrix(job["channel_id"])
-        reason = autopilot.publisher.publish_wait_reason(tiktok_id) if tiktok_id else None
-    except Exception:
-        reason = None
+    """Video đã xong đang chờ theo lịch."""
     ready_at = int(job.get("updated_at") or 0)
-    if not reason and min_lead_hours and ready_at + min_lead_hours * 3600 > now:
-        reason = (f"video làm trước lịch đăng {min_lead_hours}h — xếp lịch sớm nhất "
-                  f"{time.strftime('%d/%m %H:%M', time.localtime(ready_at + min_lead_hours * 3600))}")
-    return reason
+    if min_lead_hours and ready_at + min_lead_hours * 3600 > now:
+        return (f"video làm trước lịch đăng {min_lead_hours}h — xếp lịch sớm nhất "
+                f"{time.strftime('%d/%m %H:%M', time.localtime(ready_at + min_lead_hours * 3600))}")
+    return None
 
 
 def autopilot_snapshot(hours: int) -> Dict[str, Any]:
     now = int(time.time())
     since = now - hours * 3600
-    status = autopilot.engine_snapshot()
+    status: Dict[str, Any] = {}
     adb = _ro(AUTOPILOT_DB)
     mdb = _ro(MATRIX_DB)
     main = _ro(MAIN_DB)
@@ -129,7 +126,7 @@ def autopilot_snapshot(hours: int) -> Dict[str, Any]:
 
         nodes: Dict[str, Dict[str, Any]] = {k: _node() for k in (
             "trigger", "plan", "batch", "script", "script_ai", "registry", "assets", "images", "tts",
-            "render", "publish_check", "scheduled", "blocked", "failed", "upload", "cleanup",
+            "render", "publish_check", "scheduled", "blocked", "failed", "cancelled", "upload", "cleanup",
         )}
 
         trig = nodes["trigger"]
@@ -145,10 +142,7 @@ def autopilot_snapshot(hours: int) -> Dict[str, Any]:
                         "last_error": status.get("last_error")}
         if status.get("last_error"):
             trig["error"] = str(status["last_error"])[:300]
-        try:
-            batches = len(autopilot.planner.running_plan_ids())
-        except Exception:
-            batches = 0
+        batches = 0
         hold = int(float(cfg.get("publish_hold_until", "0") or 0))
         trig["note"] += f" · {batches} batch chạy nền" + (
             f" · giữ đăng tới {time.strftime('%d/%m %H:%M', time.localtime(hold))}" if hold > now else "")
@@ -207,6 +201,8 @@ def autopilot_snapshot(hours: int) -> Dict[str, Any]:
                 key = "retry"
             elif node_id in ("scheduled",):
                 key = "done"
+            elif node_id == "cancelled":
+                key = "CANCELLED"
             elif node_id == "failed":
                 key = "failed"
             elif j.get("locked_by"):
@@ -257,6 +253,7 @@ def autopilot_snapshot(hours: int) -> Dict[str, Any]:
             + "map kênh 1:1 · đúng niche · đúng ngôn ngữ/giọng · còn slot trong 7 ngày")
         nodes["blocked"]["note"] = ("Job nằm ở READY_TO_PUBLISH quá một chu kỳ mà chưa được lên lịch "
                                     "(sai niche/ngôn ngữ, chưa map kênh hoặc hết slot) — xem log Autopilot")
+        nodes["cancelled"]["note"] = "Job đã chủ động hủy; không tính là lỗi và không được làm lại."
 
         # Upload tasks sinh ra từ Autopilot
         up = nodes["upload"]
@@ -375,7 +372,7 @@ def publish_snapshot(hours: int) -> Dict[str, Any]:
             nodes["profile"]["note"] = f"publish_profile_channels={profile_session.get_setting('publish_profile_channels','')} · bận={len(profile_session.busy_channels())}"
             nodes["profile"]["counts"]["busy"] = len(profile_session.busy_channels())
         except Exception: pass
-        nodes["verifier"]["note"] = "Chỉ đọc chocode; nhiều ứng viên hoặc hết lịch thì giữ NEEDS_CHECK"
+        nodes["verifier"]["note"] = "Đọc cache video rồi quét như khách; nhiều ứng viên hoặc hết lịch thì giữ NEEDS_CHECK"
         nodes["confirm"]["note"] = "Đã bấm Đăng: thấy xác nhận → SUCCESS; không thấy → NEEDS_CHECK (không tự thử lại)"
         nodes["queue"]["note"] = "Scheduler quét 3s/lần; lỗi thì chờ 60·2ⁿ giây, tối đa 3 lần"
         return {

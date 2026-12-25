@@ -72,6 +72,31 @@ class GeminiServiceTest(unittest.TestCase):
             with self.assertRaises(gemini.GeminiError):
                 gemini.generate("hi")
 
+    def test_vector_learner_switches_to_gemini_web_on_429(self):
+        from bkt_web import chatgpt_web, source_remake, vector_learner
+        vector_learner._api_quota_cooldown_until = 0.0
+        parts = [{"text": "Pick rig for water"}, {"inline_data": {"mime_type": "image/png", "data": "AA=="}}]
+        err_429 = gemini.GeminiError("Gemini lỗi — gemini-3.5-flash: HTTP 429 You exceeded your current quota")
+        with mock.patch.object(gemini, "generate_json", side_effect=err_429) as api_mock, \
+             mock.patch.object(chatgpt_web, "ask_parts_json", return_value={"asset": "water_drop"}) as web_mock:
+            out1 = vector_learner._gemini(parts)
+            self.assertEqual(out1, {"asset": "water_drop"})
+            self.assertEqual(vector_learner._state["engine"], "gemini_web")
+            self.assertEqual(api_mock.call_count, 1)
+            self.assertEqual(web_mock.call_count, 1)
+
+            # Lần gọi kế tiếp trong thời gian cooldown 429 chuyển thẳng sang Gemini web, không gọi lại API đang hết quota
+            out2 = vector_learner._gemini(parts)
+            self.assertEqual(out2, {"asset": "water_drop"})
+            self.assertEqual(api_mock.call_count, 1)
+            self.assertEqual(web_mock.call_count, 2)
+
+            # source_remake cũng tự chuyển sang Gemini web khi API 429
+            out3 = source_remake._gemini(parts)
+            self.assertEqual(out3, {"asset": "water_drop"})
+            self.assertEqual(web_mock.call_count, 3)
+        vector_learner._api_quota_cooldown_until = 0.0
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import store
@@ -112,6 +113,17 @@ def get_tiktok_for_matrix(matrix_channel_id: str) -> Optional[int]:
 
 def set_channel_mapping(matrix_channel_id: str, niche_id: str, tiktok_channel_id: int,
                         country: str = "", language: str = "") -> None:
+    if not country:
+        try:
+            conn_ch = store.channels_db()
+            try:
+                row = conn_ch.execute("SELECT country FROM channels WHERE id=?", (tiktok_channel_id,)).fetchone()
+                if row and row[0]:
+                    country = str(row[0])
+            finally:
+                conn_ch.close()
+        except Exception:
+            pass
     if not language and country:
         language = country_to_language(country)
     conn = store.adb()
@@ -130,13 +142,33 @@ def set_channel_mapping(matrix_channel_id: str, niche_id: str, tiktok_channel_id
         conn.close()
 
 
-def load_matrix_channel_configs() -> Dict[str, Dict[str, Any]]:
-    """channel_id → {"niche_id", "path", "config"} từ compare_studio/config/channels/*.yaml."""
+_YAML_FILE_CACHE: Dict[str, tuple[int, int, Dict[str, Any]]] = {}
+
+
+def _load_yaml_cached(path: Path) -> Dict[str, Any]:
     import yaml
 
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        _YAML_FILE_CACHE.pop(key, None)
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _YAML_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+        return cached[2]
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    cfg = yaml.load(path.read_text(encoding="utf-8"), Loader=loader) or {}
+    _YAML_FILE_CACHE[key] = (sig[0], sig[1], cfg)
+    return cfg
+
+
+def load_matrix_channel_configs() -> Dict[str, Dict[str, Any]]:
+    """channel_id → {"niche_id", "path", "config"} từ compare_studio/config/channels/*.yaml."""
     result: Dict[str, Dict[str, Any]] = {}
     for path in sorted(store.CHANNELS_CONFIG_DIR.glob("*.yaml")):
-        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        cfg = _load_yaml_cached(path)
         channel_id = cfg.get("channel_id", path.stem)
         result[channel_id] = {"niche_id": cfg.get("niche_id", ""), "path": path, "config": cfg}
     return result
@@ -148,12 +180,10 @@ _TOPIC_TTL = 300
 
 def niche_names() -> Dict[str, str]:
     """niche_id → tên hiển thị (tiếng Việt) từ compare_studio/config/niches/*.yaml."""
-    import yaml
-
     names: Dict[str, str] = {}
     for path in sorted((store.COMPARE_DIR / "config" / "niches").glob("*.yaml")):
         try:
-            cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            cfg = _load_yaml_cached(path)
         except Exception:
             continue
         if cfg.get("niche_id"):
@@ -176,10 +206,13 @@ def account_topics(force: bool = False) -> Dict[int, Dict[str, str]]:
             tiktok_id = int(row["tiktok_channel_id"])
         except (TypeError, ValueError):
             continue
+        if tiktok_id in data:
+            continue
         cfg = (configs.get(row["matrix_channel_id"]) or {}).get("config") or {}
+        niche_id = str(cfg.get("niche_id") or row["niche_id"] or "")
         data[tiktok_id] = {
-            "niche_id": row["niche_id"] or "",
-            "niche_name": names.get(row["niche_id"], row["niche_id"] or ""),
+            "niche_id": niche_id,
+            "niche_name": names.get(niche_id, niche_id),
             "matrix_channel_id": row["matrix_channel_id"],
             "matrix_channel_name": str(cfg.get("name") or row["matrix_channel_id"]),
         }
@@ -198,7 +231,16 @@ def mapped_channels_by_niche() -> Dict[str, List[str]]:
     """
     configs = load_matrix_channel_configs()
     result: Dict[str, List[str]] = {}
+    seen_tiktok: set[int] = set()
     for row in get_channel_map():
+        try:
+            tid = int(row["tiktok_channel_id"])
+        except (TypeError, ValueError):
+            tid = None
+        if tid is not None:
+            if tid in seen_tiktok:
+                continue
+            seen_tiktok.add(tid)
         cfg = configs.get(row["matrix_channel_id"])
         if cfg and cfg["niche_id"] == row["niche_id"]:
             result.setdefault(row["niche_id"], []).append(row["matrix_channel_id"])
@@ -217,32 +259,116 @@ def _write_yaml(path, cfg: Dict[str, Any]) -> bool:
 
 
 def auto_link_channels() -> Dict[str, Any]:
-    """Gán tuần tự Matrix channels (theo niche+channel_id) ↔ TikTok accounts (theo id).
+    """Gán các Matrix channels chưa có tài khoản ↔ TikTok accounts chưa gán, giữ nguyên các cặp đã gán.
 
     Đọc country từ TikTok account → set language + giọng trong channel config YAML.
+    Không bao giờ dịch chuyển (re-zip) các acc đã gán khi có acc DIE hoặc thêm/xoá acc, tránh nhảy chủ đề.
     """
     configs = load_matrix_channel_configs()
     matrix_channels = sorted(
-        ({"channel_id": cid, "niche_id": c["niche_id"]} for cid, c in configs.items()),
+        (
+            {
+                "channel_id": cid,
+                "niche_id": c["niche_id"],
+                "language": str(((c["config"].get("publishing") or {}).get("language")) or ""),
+            }
+            for cid, c in configs.items()
+        ),
         key=lambda c: (c["niche_id"], c["channel_id"]),
     )
 
     conn = store.channels_db()
     try:
-        rows = conn.execute(
-            "SELECT id, username, status, country FROM channels WHERE status != 'DIE' ORDER BY id"
-        ).fetchall()
+        all_rows = conn.execute("SELECT id, username, status, country FROM channels ORDER BY id").fetchall()
     finally:
         conn.close()
-    # Chỉ lấy acc có country mà Matrix đọc được bằng giọng đúng ngôn ngữ
+    all_tiktok = {
+        int(r[0]): {"id": int(r[0]), "username": r[1], "status": r[2], "country": r[3] or ""}
+        for r in all_rows
+    }
+    from bkt_web import account_pacing
+
+    # Chỉ gán mới cho acc đang sống và có country mà Matrix đọc được bằng giọng đúng ngôn ngữ
     tiktok_accs = [
-        {"id": r[0], "username": r[1], "status": r[2], "country": r[3] or ""} for r in rows
-        if (r[3] or "") in COUNTRY_LANGUAGE_MAP and country_to_language(r[3]) in LANGUAGE_VOICES
+        acc for acc in all_tiktok.values()
+        if not account_pacing._is_inactive_status(acc["status"])
+        and not account_pacing.is_trash_status(acc["status"])
+        and acc["country"] in COUNTRY_LANGUAGE_MAP
+        and country_to_language(acc["country"]) in LANGUAGE_VOICES
     ]
 
-    linked = lang_updated = 0
-    count = min(len(matrix_channels), len(tiktok_accs))
-    for mc, ta in zip(matrix_channels[:count], tiktok_accs[:count]):
+    linked = lang_updated = newly_linked = 0
+    mapped_matrix_ids: set[str] = set()
+    mapped_tiktok_ids: set[int] = set()
+    stale_matrix_ids: List[str] = []
+
+    for row in get_channel_map():
+        cid = row["matrix_channel_id"]
+        try:
+            tid = int(row["tiktok_channel_id"])
+        except (TypeError, ValueError):
+            stale_matrix_ids.append(cid)
+            continue
+        if cid not in configs or tid not in all_tiktok or tid in mapped_tiktok_ids:
+            stale_matrix_ids.append(cid)
+            continue
+        # Giữ nguyên cặp cid ↔ tid đã gán (kể cả khi acc tạm thời DIE để không làm lệch các acc sau).
+        mapped_matrix_ids.add(cid)
+        mapped_tiktok_ids.add(tid)
+        acc = all_tiktok[tid]
+        yaml_niche = configs[cid]["niche_id"] or row["niche_id"]
+        lang = (
+            country_to_language(acc["country"])
+            if acc["country"] in COUNTRY_LANGUAGE_MAP and country_to_language(acc["country"]) in LANGUAGE_VOICES
+            else (row.get("language") or "vi")
+        )
+        if row["niche_id"] != yaml_niche or (acc["country"] and row.get("country") != acc["country"]) or row.get("language") != lang:
+            set_channel_mapping(cid, yaml_niche, tid, country=acc["country"] or row.get("country", ""), language=lang)
+        entry = configs[cid]
+        if lang in LANGUAGE_VOICES and entry["path"].exists() and apply_language_to_channel_config(entry["config"], lang):
+            if _write_yaml(entry["path"], entry["config"]):
+                lang_updated += 1
+        linked += 1
+
+    if stale_matrix_ids:
+        conn_adb = store.adb()
+        try:
+            conn_adb.executemany(
+                "DELETE FROM autopilot_channel_map WHERE matrix_channel_id=?",
+                [(cid,) for cid in stale_matrix_ids],
+            )
+            conn_adb.commit()
+        finally:
+            conn_adb.close()
+
+    unmapped_mc = [mc for mc in matrix_channels if mc["channel_id"] not in mapped_matrix_ids]
+    unmapped_ta = [ta for ta in tiktok_accs if ta["id"] not in mapped_tiktok_ids]
+
+    pairs: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
+    used_mc: set[str] = set()
+    used_ta: set[int] = set()
+
+    # Bước 1: ưu tiên ghép kênh Matrix chưa gán có sẵn publishing.language trùng ngôn ngữ của TikTok acc
+    mc_by_lang: Dict[str, List[Dict[str, Any]]] = {}
+    for mc in unmapped_mc:
+        mc_by_lang.setdefault(mc["language"], []).append(mc)
+    for ta in unmapped_ta:
+        lang = country_to_language(ta["country"])
+        bucket = mc_by_lang.get(lang) or []
+        while bucket and bucket[0]["channel_id"] in used_mc:
+            bucket.pop(0)
+        if bucket:
+            mc = bucket.pop(0)
+            used_mc.add(mc["channel_id"])
+            used_ta.add(ta["id"])
+            pairs.append((mc, ta))
+
+    # Bước 2: các kênh/acc còn dư ghép tuần tự theo (niche_id, channel_id)
+    rem_mc = [mc for mc in unmapped_mc if mc["channel_id"] not in used_mc]
+    rem_ta = [ta for ta in unmapped_ta if ta["id"] not in used_ta]
+    pairs.extend(zip(rem_mc, rem_ta))
+
+    for mc, ta in pairs:
         language = country_to_language(ta["country"])
         set_channel_mapping(mc["channel_id"], mc["niche_id"], ta["id"], country=ta["country"], language=language)
         entry = configs[mc["channel_id"]]
@@ -250,14 +376,24 @@ def auto_link_channels() -> Dict[str, Any]:
             if _write_yaml(entry["path"], entry["config"]):
                 lang_updated += 1
         linked += 1
+        newly_linked += 1
 
+    _TOPIC_CACHE["at"] = 0.0
+    try:
+        from bkt_web import channel_roles
+        channel_roles._CACHE["at"] = 0.0
+    except Exception:
+        pass
+
+    count = min(len(matrix_channels), len(mapped_tiktok_ids | {ta["id"] for ta in tiktok_accs}))
     return {
         "linked": linked,
+        "newly_linked": newly_linked,
         "language_updated": lang_updated,
         "matrix_channels_total": len(matrix_channels),
         "tiktok_accounts_bkt": len(tiktok_accs),
         "country_language_map": {ta["country"]: country_to_language(ta["country"]) for ta in tiktok_accs},
-        "message": f"Đã gán {linked}/{count} channels, cập nhật {lang_updated} language configs",
+        "message": f"Đã gán {linked}/{count} channels (mới gán {newly_linked}), cập nhật {lang_updated} language configs",
     }
 
 

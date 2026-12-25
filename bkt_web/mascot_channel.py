@@ -84,6 +84,15 @@ def pick_topic(account: int, lang: str) -> str:
     return topic
 
 
+def _python_bin() -> str:
+    for rel in ("venv/bin/python", ".venv/bin/python"):
+        candidate = REPO / rel
+        if candidate.is_file():
+            return str(candidate)
+    import sys
+    return sys.executable
+
+
 def make_video(cfg: Dict[str, Any]) -> Dict[str, Any]:
     account, lang = int(cfg["account"]), cfg.get("lang", "de")
     topic = pick_topic(account, lang)
@@ -91,7 +100,7 @@ def make_video(cfg: Dict[str, Any]) -> Dict[str, Any]:
     BASE.mkdir(parents=True, exist_ok=True)
     with _topics_file(account).open("a", encoding="utf-8") as fh:
         fh.write(topic + "\n")
-    r = subprocess.run([str(REPO / "venv" / "bin" / "python"), str(TOOL), "--topic", topic, "--lang", lang, "--id", vid,
+    r = subprocess.run([_python_bin(), str(TOOL), "--topic", topic, "--lang", lang, "--id", vid,
                         "--account", str(account)], cwd=str(REPO), capture_output=True, text=True, timeout=3 * 3600)
     if r.returncode:
         raise RuntimeError(f"{vid}: {(r.stderr or r.stdout)[-500:]}")

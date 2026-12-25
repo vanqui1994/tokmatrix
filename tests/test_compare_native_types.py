@@ -271,6 +271,31 @@ class VideoSummaryLangTest(TempVideosMixin, unittest.TestCase):
         (d / "index.html").write_text('<html lang="vi"><body></body></html>')
         summary = asyncio.run(cn.video_summary("science-space-01-e6a5b0cc"))
         self.assertEqual(summary["lang"], "de")
+        self.assertFalse(summary["hasPoster"])
+
+    def test_has_poster_and_summary_cache_invalidation(self):
+        slug = "vox-cache-test-vi"
+        d = self.make_video(slug, {
+            "meta.json": {"type": "vox", "lang": "vi", "duration": 45, "voxConfig": {"topicTitle": "Tiêu đề 1", "beats": [{"line": "a"}]}},
+        })
+        s1 = asyncio.run(cn.video_summary(slug))
+        self.assertEqual(s1["title"], "Tiêu đề 1")
+        self.assertFalse(s1["hasPoster"])
+        self.assertFalse(s1["hasRender"])
+
+        # Thêm poster và sửa tiêu đề -> cache tự làm mới nhờ mtime
+        poster = d / "assets" / "images" / "scene-1.jpg"
+        poster.parent.mkdir(parents=True, exist_ok=True)
+        poster.write_bytes(b"\xff\xd8\xff\xe0")
+        (d / "meta.json").write_text(json.dumps({
+            "type": "vox", "lang": "vi", "duration": 45,
+            "voxConfig": {"topicTitle": "Tiêu đề 2", "beats": [{"line": "a"}, {"line": "b"}]},
+        }), encoding="utf-8")
+
+        s2 = asyncio.run(cn.video_summary(slug))
+        self.assertEqual(s2["title"], "Tiêu đề 2")
+        self.assertEqual(s2["lines"], 2)
+        self.assertTrue(s2["hasPoster"])
 
 
 if __name__ == "__main__":

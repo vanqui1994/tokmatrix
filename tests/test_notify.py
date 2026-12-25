@@ -305,6 +305,25 @@ class WatcherTests(NotifyTestBase):
             c.close()
         self.assertIn("VPS", self.outbox()[0][3])
 
+    def test_channel_bkt_and_die_alerts(self):
+        c = self.conn()
+        try:
+            c.executescript(
+                "ALTER TABLE channels ADD COLUMN status TEXT DEFAULT 'CHƯA BKT';"
+                "ALTER TABLE channels ADD COLUMN follower_count INTEGER DEFAULT 0;"
+                "ALTER TABLE channels ADD COLUMN view_count INTEGER DEFAULT 0;"
+                "ALTER TABLE channels ADD COLUMN country TEXT DEFAULT 'DE';"
+            )
+            self.assertEqual(notify.check_channels(c), 0)  # lần đầu chỉ khởi tạo
+            c.execute("UPDATE channels SET status='BKT', follower_count=10500, view_count=120000 WHERE id=1")
+            c.commit()
+            self.assertEqual(notify.check_channels(c), 1)
+            self.assertEqual(notify.check_channels(c), 0)  # không báo trùng
+        finally:
+            c.close()
+        self.assertEqual(self.outbox()[0][:2], ("channel_bkt", "warn"))
+        self.assertIn("Bật Kiếm Tiền", self.outbox()[0][3])
+
 
 if __name__ == "__main__":
     unittest.main()

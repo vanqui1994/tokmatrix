@@ -24,6 +24,11 @@ router = APIRouter()
 SECRET_SETTING_KEYS = {"api_captcha", "proxy_list"}
 
 
+@router.get("/api/health")
+def api_health():
+    return {"ok": True, "status": "ok"}
+
+
 @router.get("/api/system/workers")
 def api_system_workers():
     """Worker chạy nền: bật/tắt theo env, số thread đang sống (bkt_web/workers.py)."""
@@ -91,8 +96,9 @@ def get_system_settings():
         elif k in ALLOWED_SETTING_KEYS:
             settings_dict[k] = v
 
-    # Khoá captcha lấy từ kho chung (Cài Đặt Hệ Thống → Kho Khoá API)
+    # Khoá captcha và danh sách proxy lấy trạng thái từ kho chung (không trả nguyên văn bí mật ra trình duyệt)
     settings_dict["api_captcha_configured"] = bool(key_vault.get_key("captcha.achi"))
+    settings_dict["proxy_list_configured"] = bool(key_vault.get_key("proxy.list"))
 
     return settings_dict
 
@@ -107,10 +113,12 @@ def save_system_settings(data: Dict[str, Any]):
             raise HTTPException(status_code=400, detail=f"Setting không hợp lệ: {k}")
         value = str(v)
         if k in SECRET_SETTING_KEYS:
-            # Giữ tương thích với giao diện cũ: key gửi vào đây được chuyển
-            # thẳng sang kho khoá chung chứ không lưu ở bảng settings nữa.
-            if value and k == "api_captcha":
+            # Giữ tương thích với giao diện cũ: bí mật gửi vào đây được chuyển
+            # thẳng sang kho khoá chung (Fernet) chứ không lưu nguyên văn ở bảng settings.
+            if k == "api_captcha" and value:
                 key_vault.set_key("captcha.achi", value)
+            elif k == "proxy_list" and value:
+                key_vault.set_key("proxy.list", value)
             continue
         c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, value))
     conn.commit()

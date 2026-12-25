@@ -72,6 +72,10 @@ def _channel(conn, channel_id: Any) -> Dict[str, Any]:
     row = conn.execute("SELECT id, username, note, country, cookie FROM channels WHERE id=?", (channel_id,)).fetchone()
     if not row:
         raise PublishError(404, "Kênh không tồn tại")
+    from bkt_web import account_pacing
+
+    if account_pacing.is_trash_status(account_pacing.channel_status(channel_id, conn)):
+        raise PublishError(409, f"Kênh #{channel_id} đang ở Thùng rác — đã ngừng xếp lịch")
     if not row[4]:
         raise PublishError(400, f"Kênh #{channel_id} chưa có cookie — cập nhật cookie trước khi đăng")
     return {"id": row[0], "username": row[1] or row[2] or f"ID {row[0]}", "country": row[3] or ""}
@@ -148,7 +152,7 @@ def enqueue_upload(
         conn.close()
 
 
-def _kit_caption(slug: str) -> Dict[str, str]:
+def _kit_caption(slug: str) -> Dict[str, Any]:
     """Caption + hashtag theo thể loại (publish_kit) cho task tự đăng tạo lúc video chưa có."""
     import asyncio
     try:
@@ -157,9 +161,14 @@ def _kit_caption(slug: str) -> Dict[str, str]:
         from publish_kit import build_publish_kit
     try:
         kit = asyncio.run(build_publish_kit(slug))
-        return {"caption": kit.get("caption") or "", "hashtags": kit.get("hashtagString") or ""}
+        return {
+            "caption": kit.get("caption") or "",
+            "hashtags": kit.get("hashtagString") or "",
+            "topic_tags": list(kit.get("topicHashtags") or []),
+            "ai_generated": bool(kit.get("aiGenerated", False)),
+        }
     except Exception:
-        return {"caption": "", "hashtags": ""}
+        return {"caption": "", "hashtags": "", "topic_tags": [], "ai_generated": False}
 
 
 def activate_waiting(slug: str, *, run_id: str, render_ok: bool, started_at_ms: float, blocked_by_images: bool = False,
@@ -223,7 +232,11 @@ def startup_cleanup(db_path: Optional[Path] = None) -> None:
                       error_message='Ứng dụng khởi động lại sau khi đã bấm Đăng — kiểm tra kênh trước khi thử lại'
                WHERE status='UPLOADING' AND COALESCE(clicked_post_at,0) > 0"""
         )
-        conn.execute("UPDATE upload_tasks SET status='QUEUED', next_retry_at=0 WHERE status='UPLOADING'")
+        conn.execute(
+            "UPDATE upload_tasks SET status='QUEUED', next_retry_at=0, "
+            "attempt_count=CASE WHEN COALESCE(attempt_count, 0) > 0 THEN attempt_count - 1 ELSE 0 END "
+            "WHERE status='UPLOADING'"
+        )
         # Chờ render mà tác vụ render đã mất theo tiến trình cũ → lỗi; chờ ảnh Antigravity thì giữ.
         for task_id, slug in conn.execute("SELECT id, video_slug FROM upload_tasks WHERE status='WAITING_RENDER'").fetchall():
             try:

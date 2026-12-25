@@ -95,7 +95,10 @@
     try { data = text ? JSON.parse(text) : {}; } catch (_) { /* không phải JSON */ }
     if (!res.ok || (data && data.success === false && opts.strict !== false)) {
       const d = data && typeof data === 'object' ? (data.detail ?? data.message ?? data.error) : text;
-      const msg = typeof d === 'string' ? d : Array.isArray(d) ? d.map((x) => x.msg || JSON.stringify(x)).join('; ') : (d && d.message) || `Lỗi HTTP ${res.status}`;
+      let msg = typeof d === 'string' ? d : Array.isArray(d) ? d.map((x) => x.msg || JSON.stringify(x)).join('; ') : (d && d.message) || `Lỗi HTTP ${res.status}`;
+      if (typeof msg === 'string' && (/^\s*</.test(msg) || /Cloudflare|origin web server/i.test(msg))) {
+        msg = `Máy chủ hoặc TikTok phản hồi chậm (HTTP ${res.status}) — vui lòng thử lại sau vài giây`;
+      }
       throw new ApiError(res.status, msg || `Lỗi HTTP ${res.status}`, data);
     }
     return data;
@@ -104,12 +107,94 @@
     const p = Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== null && v !== '');
     return p.length ? '?' + new URLSearchParams(p).toString() : '';
   };
+  const _getCache = new Map();
+  const _inflightGet = new Map();
+  const CACHE_STORAGE_PREFIX = 'tm_cache_v2:';
+  const _cacheCounters = { hits: 0, misses: 0 };
+  function cacheStats() {
+    const total = _cacheCounters.hits + _cacheCounters.misses;
+    return {
+      hits: _cacheCounters.hits,
+      misses: _cacheCounters.misses,
+      hitRate: total ? Math.round((_cacheCounters.hits * 100) / total) : 100,
+    };
+  }
+  Object.defineProperties(cacheStats, {
+    hits: { get: () => _cacheCounters.hits, set: (v) => { _cacheCounters.hits = v; } },
+    misses: { get: () => _cacheCounters.misses, set: (v) => { _cacheCounters.misses = v; } },
+  });
+
+  function clearApiCache(prefix = '') {
+    if (!prefix) {
+      const keepCatalog = _getCache.get('/api/tiktok-metadata/catalog');
+      _getCache.clear();
+      if (keepCatalog) _getCache.set('/api/tiktok-metadata/catalog', keepCatalog);
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith(CACHE_STORAGE_PREFIX) && !k.endsWith('/api/tiktok-metadata/catalog')) {
+            sessionStorage.removeItem(k);
+          }
+        }
+      } catch (_) {}
+      return;
+    }
+    for (const k of _getCache.keys()) if (k.startsWith(prefix)) _getCache.delete(k);
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(CACHE_STORAGE_PREFIX + prefix)) sessionStorage.removeItem(k);
+      }
+    } catch (_) {}
+  }
+
+  async function cachedGet(p, params, ttlMs = 15000, o = {}) {
+    const url = p + qs(params);
+    const now = Date.now();
+    const effectiveTtl = url.startsWith('/api/tiktok-metadata/catalog') ? 86400000 : ttlMs;
+    const hit = _getCache.get(url);
+    if (hit && now - hit.at < effectiveTtl) {
+      _cacheCounters.hits++;
+      return hit.data;
+    }
+    // Đọc L2 sessionStorage nếu vừa F5 trang và cache còn hạn
+    try {
+      const raw = sessionStorage.getItem(CACHE_STORAGE_PREFIX + url);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && now - parsed.at < effectiveTtl) {
+          _getCache.set(url, parsed);
+          _cacheCounters.hits++;
+          return parsed.data;
+        }
+      }
+    } catch (_) {}
+
+    if (_inflightGet.has(url)) return _inflightGet.get(url);
+    _cacheCounters.misses++;
+    const pr = request('GET', url, undefined, o).then((data) => {
+      const entry = { at: Date.now(), data };
+      _getCache.set(url, entry);
+      if (url.length < 180) {
+        try {
+          const serialized = JSON.stringify(entry);
+          if (serialized.length < 350000) sessionStorage.setItem(CACHE_STORAGE_PREFIX + url, serialized);
+        } catch (_) {}
+      }
+      return data;
+    }).finally(() => _inflightGet.delete(url));
+    _inflightGet.set(url, pr);
+    return pr;
+  }
   const api = {
     get: (p, params, o) => request('GET', p + qs(params), undefined, o),
-    post: (p, b, o) => request('POST', p, b === undefined ? {} : b, o),
-    put: (p, b, o) => request('PUT', p, b === undefined ? {} : b, o),
-    patch: (p, b, o) => request('PATCH', p, b === undefined ? {} : b, o),
-    del: (p, b, o) => request('DELETE', p, b, o),
+    cached: cachedGet,
+    clearCache: clearApiCache,
+    invalidateCache: clearApiCache,
+    post: (p, b, o) => { clearApiCache(); return request('POST', p, b === undefined ? {} : b, o); },
+    put: (p, b, o) => { clearApiCache(); return request('PUT', p, b === undefined ? {} : b, o); },
+    patch: (p, b, o) => { clearApiCache(); return request('PATCH', p, b === undefined ? {} : b, o); },
+    del: (p, b, o) => { clearApiCache(); return request('DELETE', p, b, o); },
     ApiError,
   };
 
@@ -241,9 +326,15 @@
       ${href ? `<a href="${href}" class="small-box-footer link-light link-underline-opacity-0">Xem chi tiết <i class="bi bi-arrow-right-circle"></i></a>` : ''}
     </div>`;
 
-  const infoBox = ({ value, label, icon = 'info', tone = 'primary' }) => `
-    <div class="info-box"><span class="info-box-icon text-bg-${tone} shadow-sm"><i class="bi bi-${icon}"></i></span>
-    <div class="info-box-content"><span class="info-box-text">${esc(label)}</span><span class="info-box-number">${esc(value)}</span></div></div>`;
+  const infoBox = ({ value, label, sub = '', icon = 'info', tone = 'primary', active = false, action = '', tab = '' }) => `
+    <div class="info-box tm-kpi-card ${active ? 'tm-kpi-active border-' + tone : ''}" ${action ? `data-action="${esc(action)}" data-tab="${esc(tab)}" role="button"` : ''}>
+      <span class="info-box-icon text-bg-${tone} shadow-sm"><i class="bi bi-${icon}"></i></span>
+      <div class="info-box-content">
+        <span class="info-box-text">${esc(label)}</span>
+        <span class="info-box-number">${esc(value)}</span>
+        ${sub ? `<span class="tm-kpi-sub">${esc(sub)}</span>` : ''}
+      </div>
+    </div>`;
 
   /** Card AdminLTE. tools: HTML các nút ở góc phải. */
   function card({ title, icon, tools = '', body = '', footer = '', tone = '', cls = '', bodyCls = '' }) {
@@ -265,28 +356,43 @@
   }
 
   /**
-   * Bảng dữ liệu có ô tìm kiếm, sắp xếp, phân trang phía client.
+   * Bảng dữ liệu có ô tìm kiếm (đánh chỉ mục trước), sắp xếp, phân trang linh hoạt, chọn nhiều dòng (selectable).
    * columns: [{key, label, render(row) → HTML, sort(row) → giá trị, cls, width}]
    */
-  function dataTable(container, { columns, rows, pageSize = 25, search = true, empty: emptyText = 'Không có dòng nào', rowKey, toolbar = '', onRender }) {
-    const state = { q: '', sortKey: null, dir: 1, page: 0, rows: rows || [], loading: rows === undefined };
+  function dataTable(container, { columns, rows, pageSize = 25, search = true, empty: emptyText = 'Không có dòng nào', rowKey, toolbar = '', onRender, selectable = false, onSelect }) {
+    const selected = new Set();
+    const state = { q: '', sortKey: null, dir: 1, page: 0, pageSize, rows: rows || [], loading: rows === undefined };
+    const val = (c, r) => (c.sort ? c.sort(r) : r[c.key]);
+    const indexRows = (list) => {
+      for (const r of list) {
+        r._dtSearch = columns.map((c) => String(c.text ? c.text(r) : val(c, r) ?? '')).join(' ').toLowerCase();
+      }
+    };
+    if (state.rows.length) indexRows(state.rows);
+
     container.innerHTML = `
-      <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
-        ${search ? `<div class="input-group input-group-sm" style="max-width:280px"><span class="input-group-text"><i class="bi bi-search"></i></span>
-          <input type="search" class="form-control" placeholder="Tìm…" data-dt-q></div>` : ''}
+      <div class="d-flex flex-wrap gap-2 align-items-center mb-2 tm-dt-bar">
+        ${search ? `<div class="input-group input-group-sm tm-search-box" style="min-width:280px;max-width:360px;flex:1 1 280px"><span class="input-group-text"><i class="bi bi-search"></i></span>
+          <input type="search" class="form-control" placeholder="Tìm nhanh @username, #ID, nước, ghi chú…" data-dt-q></div>` : ''}
         <div class="ms-auto d-flex flex-wrap gap-2 align-items-center" data-dt-toolbar>${toolbar}</div>
       </div>
-      <div class="table-responsive"><table class="table table-sm table-hover align-middle mb-0">
-        <thead><tr>${columns.map((c) => `<th class="${c.cls || ''} ${c.sort !== false ? 'dt-sortable' : ''}" style="${c.width ? 'width:' + c.width : ''}" data-key="${c.key}">${esc(c.label)}</th>`).join('')}</tr></thead>
+      <div class="table-responsive"><table class="table table-sm table-hover align-middle mb-0 tm-table">
+        <thead><tr>
+          ${selectable && rowKey ? '<th style="width:32px" class="text-center"><input type="checkbox" class="form-check-input" data-dt-check-all title="Chọn/bỏ chọn trang này"></th>' : ''}
+          ${columns.map((c) => `<th class="${c.cls || ''} ${c.sort !== false ? 'dt-sortable' : ''}" style="${c.width ? 'width:' + c.width : ''}" data-key="${c.key}">${esc(c.label)}</th>`).join('')}
+        </tr></thead>
         <tbody></tbody></table></div>
-      <div class="d-flex justify-content-between align-items-center mt-2 small text-body-secondary" data-dt-foot></div>`;
-    const tbody = $('tbody', container), foot = $('[data-dt-foot]', container);
-    const val = (c, r) => (c.sort ? c.sort(r) : r[c.key]);
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2 small text-body-secondary" data-dt-foot></div>`;
+    const tbody = $('tbody', container), foot = $('[data-dt-foot]', container), checkAllEl = $('[data-dt-check-all]', container);
+
     function view() {
       let list = state.rows;
       if (state.q) {
-        const q = state.q.toLowerCase();
-        list = list.filter((r) => columns.some((c) => String(c.text ? c.text(r) : val(c, r) ?? '').toLowerCase().includes(q)));
+        const terms = state.q.toLowerCase().split(/\s+/).filter(Boolean);
+        list = list.filter((r) => {
+          const hay = r._dtSearch ?? columns.map((c) => String(c.text ? c.text(r) : val(c, r) ?? '')).join(' ').toLowerCase();
+          return terms.every((t) => hay.includes(t));
+        });
       }
       if (state.sortKey) {
         const c = columns.find((x) => x.key === state.sortKey);
@@ -297,44 +403,137 @@
       }
       return list;
     }
+
+    function syncCheckAll(slice) {
+      if (!checkAllEl || !rowKey) return;
+      if (!slice.length) { checkAllEl.checked = false; checkAllEl.indeterminate = false; return; }
+      const checkedCount = slice.filter((r) => selected.has(r[rowKey])).length;
+      checkAllEl.checked = checkedCount === slice.length;
+      checkAllEl.indeterminate = checkedCount > 0 && checkedCount < slice.length;
+    }
+
+    function notifySelect() {
+      if (onSelect) onSelect(selected);
+    }
+
     function render() {
+      const colSpan = columns.length + (selectable && rowKey ? 1 : 0);
       if (state.loading) {
-        tbody.innerHTML = Array.from({ length: 6 }, () => `<tr class="skeleton-row">${columns.map(() => '<td><span class="skeleton"></span></td>').join('')}</tr>`).join('');
+        tbody.innerHTML = Array.from({ length: 6 }, () => `<tr class="skeleton-row">${Array.from({ length: colSpan }, () => '<td><span class="skeleton"></span></td>').join('')}</tr>`).join('');
         foot.innerHTML = '<span><span class="spinner-border spinner-border-sm me-1"></span>Đang tải…</span>';
         return;
       }
       const list = view();
-      const pages = Math.max(1, Math.ceil(list.length / pageSize));
+      const effSize = state.pageSize > 0 ? state.pageSize : Math.max(1, list.length);
+      const pages = Math.max(1, Math.ceil(list.length / effSize));
       state.page = Math.min(state.page, pages - 1);
-      const slice = list.slice(state.page * pageSize, (state.page + 1) * pageSize);
-      tbody.innerHTML = slice.length ? slice.map((r) => `<tr ${rowKey ? `data-key="${esc(r[rowKey])}"` : ''}>${columns.map((c) =>
-        `<td class="${c.cls || ''}">${c.render ? c.render(r) : esc(r[c.key] ?? '')}</td>`).join('')}</tr>`).join('')
-        : `<tr><td colspan="${columns.length}">${empty(emptyText)}</td></tr>`;
-      foot.innerHTML = `<span>${fmt.num(list.length)} dòng${list.length !== state.rows.length ? ` (lọc từ ${fmt.num(state.rows.length)})` : ''}</span>
-        ${pages > 1 ? `<div class="btn-group btn-group-sm"><button class="btn btn-outline-secondary" data-p="-1" ${state.page ? '' : 'disabled'}><i class="bi bi-chevron-left"></i></button>
-        <span class="btn btn-outline-secondary disabled">${state.page + 1}/${pages}</span>
-        <button class="btn btn-outline-secondary" data-p="1" ${state.page < pages - 1 ? '' : 'disabled'}><i class="bi bi-chevron-right"></i></button></div>` : ''}`;
+      const slice = list.slice(state.page * effSize, (state.page + 1) * effSize);
+      if (window.bootstrap?.Dropdown) {
+        $$('[data-bs-toggle="dropdown"]', tbody).forEach((el) => window.bootstrap.Dropdown.getInstance(el)?.dispose());
+      }
+      tbody.innerHTML = slice.length ? slice.map((r) => {
+        const rk = rowKey ? r[rowKey] : null;
+        const isSel = rk != null && selected.has(rk);
+        return `<tr ${rk != null ? `data-key="${esc(rk)}"` : ''} class="${isSel ? 'table-active tm-row-selected' : ''}">
+          ${selectable && rowKey ? `<td class="text-center"><input type="checkbox" class="form-check-input" data-dt-check="${esc(rk)}" ${isSel ? 'checked' : ''}></td>` : ''}
+          ${columns.map((c) => `<td class="${c.cls || ''}">${c.render ? c.render(r) : esc(r[c.key] ?? '')}</td>`).join('')}
+        </tr>`;
+      }).join('') : `<tr><td colspan="${colSpan}">${empty(emptyText)}</td></tr>`;
+      const tblWrap = tbody.closest('.table-responsive');
+      if (tblWrap) tblWrap.scrollTop = 0;
+      if (window.bootstrap?.Dropdown) {
+        $$('[data-bs-toggle="dropdown"]', tbody).forEach((el) => {
+          window.bootstrap.Dropdown.getOrCreateInstance(el, {
+            popperConfig(def) { return { ...(def || {}), strategy: 'fixed' }; },
+          });
+        });
+      }
+
+      syncCheckAll(slice);
+      const sizes = [[30, '30/trang'], [50, '50/trang'], [100, '100/trang'], [0, 'Tất cả']];
+      foot.innerHTML = `<div class="d-flex align-items-center gap-2">
+          <span>Hiển thị <b>${fmt.num(slice.length)}</b> / <b>${fmt.num(list.length)}</b> dòng${list.length !== state.rows.length ? ` (lọc từ ${fmt.num(state.rows.length)})` : ''}</span>
+          ${selected.size ? `<span class="badge text-bg-primary">Đã chọn ${fmt.num(selected.size)}</span>` : ''}
+        </div>
+        <div class="d-flex align-items-center gap-2">
+          <select class="form-select form-select-sm" data-dt-size style="width:auto;padding-top:.1rem;padding-bottom:.1rem;font-size:.78rem">
+            ${sizes.map(([v, l]) => `<option value="${v}" ${state.pageSize === v ? 'selected' : ''}>${l}</option>`).join('')}
+          </select>
+          ${pages > 1 ? `<div class="btn-group btn-group-sm"><button class="btn btn-outline-secondary" data-p="-1" ${state.page ? '' : 'disabled'}><i class="bi bi-chevron-left"></i></button>
+          <span class="btn btn-outline-secondary disabled">${state.page + 1}/${pages}</span>
+          <button class="btn btn-outline-secondary" data-p="1" ${state.page < pages - 1 ? '' : 'disabled'}><i class="bi bi-chevron-right"></i></button></div>` : ''}
+        </div>`;
       $$('th[data-key]', container).forEach((th) => {
         th.classList.toggle('dt-asc', th.dataset.key === state.sortKey && state.dir === 1);
         th.classList.toggle('dt-desc', th.dataset.key === state.sortKey && state.dir === -1);
       });
       if (onRender) onRender(tbody);
     }
+
     const q = $('[data-dt-q]', container);
-    if (q) q.addEventListener('input', () => { state.q = q.value.trim(); state.page = 0; render(); });
+    let qRaf = 0;
+    if (q) q.addEventListener('input', () => {
+      cancelAnimationFrame(qRaf);
+      qRaf = requestAnimationFrame(() => { state.q = q.value.trim(); state.page = 0; render(); });
+    });
     $$('th.dt-sortable', container).forEach((th) => th.addEventListener('click', () => {
       state.dir = state.sortKey === th.dataset.key ? -state.dir : 1;
       state.sortKey = th.dataset.key;
       render();
     }));
+    if (checkAllEl && rowKey) {
+      checkAllEl.addEventListener('change', () => {
+        const list = view();
+        const effSize = state.pageSize > 0 ? state.pageSize : Math.max(1, list.length);
+        const slice = list.slice(state.page * effSize, (state.page + 1) * effSize);
+        for (const r of slice) {
+          if (checkAllEl.checked) selected.add(r[rowKey]);
+          else selected.delete(r[rowKey]);
+        }
+        render();
+        notifySelect();
+      });
+    }
+    tbody.addEventListener('change', (e) => {
+      const cb = e.target.closest('[data-dt-check]');
+      if (!cb || !rowKey) return;
+      const rawKey = cb.dataset.dtCheck;
+      const matchRow = state.rows.find((r) => String(r[rowKey]) === rawKey);
+      const keyVal = matchRow ? matchRow[rowKey] : rawKey;
+      if (cb.checked) selected.add(keyVal);
+      else selected.delete(keyVal);
+      const tr = cb.closest('tr');
+      if (tr) tr.classList.toggle('table-active', cb.checked);
+      const list = view();
+      const effSize = state.pageSize > 0 ? state.pageSize : Math.max(1, list.length);
+      syncCheckAll(list.slice(state.page * effSize, (state.page + 1) * effSize));
+      notifySelect();
+    });
     foot.addEventListener('click', (e) => { const b = e.target.closest('[data-p]'); if (b) { state.page += Number(b.dataset.p); render(); } });
+    foot.addEventListener('change', (e) => {
+      const s = e.target.closest('[data-dt-size]');
+      if (s) { state.pageSize = Number(s.value); state.page = 0; render(); }
+    });
     render();
     return {
-      setRows(r) { state.rows = r || []; state.loading = false; render(); },
+      setRows(r) {
+        state.rows = r || [];
+        indexRows(state.rows);
+        state.loading = false;
+        if (tbody.querySelector('.dropdown-menu.show')) {
+          tbody.addEventListener('hidden.bs.dropdown', () => render(), { once: true });
+          return;
+        }
+        render();
+      },
       setLoading(v = true) { state.loading = v; render(); },
       get rows() { return state.rows; },
+      filteredRows: view,
+      selected,
+      clearSelection() { selected.clear(); render(); notifySelect(); },
+      selectFiltered() { for (const r of view()) if (rowKey && r[rowKey] != null) selected.add(r[rowKey]); render(); notifySelect(); },
       toolbar: $('[data-dt-toolbar]', container),
-      refresh: render,
+      refresh: () => { indexRows(state.rows); render(); },
     };
   }
 
@@ -415,10 +614,10 @@
   }
 
   async function refreshBadges() {
-    for (const p of PAGES.values()) {
-      if (!p.badge) continue;
+    await Promise.allSettled([...PAGES.values()].map(async (p) => {
+      if (!p.badge) return;
       const el = $(`[data-badge="${p.id}"]`);
-      if (!el) continue;
+      if (!el) return;
       try {
         const b = await p.badge();
         const v = b && typeof b === 'object' ? b : { text: b };
@@ -426,17 +625,23 @@
         el.textContent = v.text ?? '';
         el.className = `nav-badge badge float-end text-bg-${v.tone || 'secondary'}` + (v.text == null || v.text === '' || v.text === 0 ? ' d-none' : '');
       } catch (_) { /* huy hiệu không quan trọng */ }
-    }
+    }));
   }
 
   async function route() {
     const r = parseHash();
     const def = PAGES.get(r.id) || PAGES.get('dashboard');
     if (active) active.leave();
+    // Mỗi lần vào trang dùng một bản sao MỚI của #page. bindActions gắn click lên chính phần tử này và không bao giờ gỡ; nếu giữ
+    // nguyên, mọi phiên bản trang cũ (vd Lịch đăng mở ở tab Hàng đợi) vẫn xử lý click của trang mới và ghi giao diện của chúng đè
+    // lên (13/10: tab "Lịch tháng" sáng nhưng thân trang là Hàng đợi sau khi bấm sang tháng khác). cloneNode không sao chép
+    // listener; phiên bản cũ ghi tiếp vào phần tử đã tách khỏi cây nên vô hại. Giữ nội dung cũ (cloneNode(true)) cho hiệu ứng rời trang.
+    const oldPage = $('#page'), page = oldPage.cloneNode(true);
+    oldPage.replaceWith(page);
     const timers = [], leaves = [], ctrl = new AbortController();
     let alive = true;
     const ctx = {
-      id: def.id, sub: r.sub, rest: r.rest, params: r.params, el: $('#page'), signal: ctrl.signal,
+      id: def.id, sub: r.sub, rest: r.rest, params: r.params, el: page, signal: ctrl.signal,
       /** Lặp fn mỗi ms khi tab đang hiển thị; tự dừng khi rời trang. */
       every(ms, fn) {
         const t = setInterval(() => { if (!document.hidden && alive) quietly(fn); }, ms);
@@ -472,9 +677,10 @@
     const firstPaint = new MutationObserver(() => { settle(); firstPaint.disconnect(); });
     firstPaint.observe(ctx.el, { childList: true });
     ctx.onLeave(() => { clearTimeout(slow); firstPaint.disconnect(); });
-    try { await def.render(ctx); settle(); }
+    try { await def.render(ctx); if (alive) settle(); }
     catch (e) {
-      if (e.name === 'AbortError') return;
+      if (!alive || e.name === 'AbortError') return;
+      settle();
       ctx.el.innerHTML = `<div class="alert alert-danger"><i class="bi bi-exclamation-octagon me-2"></i>Không tải được trang: ${esc(e.message)}</div>`;
     }
   }
@@ -498,11 +704,19 @@
   function start() {
     initTheme();
     buildMenu();
+    document.addEventListener('pointerdown', (e) => {
+      const btn = e.target.closest('.table-responsive [data-bs-toggle="dropdown"]');
+      if (btn && window.bootstrap?.Dropdown) {
+        window.bootstrap.Dropdown.getOrCreateInstance(btn, {
+          popperConfig(def) { return { ...(def || {}), strategy: 'fixed' }; },
+        });
+      }
+    }, true);
     window.addEventListener('hashchange', route);
     if (!location.hash) history.replaceState(null, '', '#/dashboard');
     route();
-    quietly(refreshBadges);
-    setInterval(() => { if (!document.hidden) quietly(refreshBadges); }, 30000);
+    setTimeout(() => quietly(refreshBadges), 1500);
+    setInterval(() => { if (!document.hidden) quietly(refreshBadges); }, 60000);
     const clock = () => { $('#hdr-clock').textContent = new Date().toLocaleString('vi-VN', { weekday: 'short', hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' }); };
     clock(); setInterval(clock, 30000);
     api.get('/api/auth/me').then((me) => { if (me && me.username) $('#hdr-user span').textContent = me.username; }).catch(() => {});
@@ -516,6 +730,6 @@
   window.App = {
     api, esc, $, $$, h, fmt, toast, notifyError, modal, confirm: confirmBox, formModal, field, readForm,
     badge, statusTone, STATUS_LABEL, statBox, infoBox, card, empty, spinner, cardLoading, dataTable, bindActions, tabs,
-    group, page, start, refreshBadges, go: (hash) => { location.hash = hash; },
+    group, page, start, refreshBadges, cacheStats, go: (hash) => { location.hash = hash; },
   };
 })();

@@ -8,10 +8,24 @@ from playwright.async_api import async_playwright
 DELETE_JS = """async (itemId) => {
     const token = (document.cookie.match(/tt_csrf_token=([^;]+)/) || [])[1] || '';
     const query = new URLSearchParams({aweme_id: itemId, tt_csrf_token: token});
-    const response = await fetch('/api/aweme/delete/?' + query, {
-        method: 'POST', credentials: 'include', headers: {'tt-csrf-token': token}
+    const url = '/api/aweme/delete/?' + query;
+    try {
+        const response = await fetch(url, {
+            method: 'POST', credentials: 'include', headers: {'tt-csrf-token': token}
+        });
+        if (response && typeof response.status === 'number') {
+            return {http_status: response.status, body: (await response.text()).slice(0, 1500)};
+        }
+    } catch (e) {}
+    return await new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url, true);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader('tt-csrf-token', token);
+        xhr.onload = () => resolve({http_status: xhr.status, body: (xhr.responseText || '').slice(0, 1500)});
+        xhr.onerror = () => resolve({http_status: 0, body: ''});
+        xhr.send();
     });
-    return {http_status: response.status, body: (await response.text()).slice(0, 1500)};
 }"""
 
 

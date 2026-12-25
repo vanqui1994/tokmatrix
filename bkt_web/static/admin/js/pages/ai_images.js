@@ -1,4 +1,4 @@
-/* Tài nguyên AI: hàng đợi & thư viện ảnh, nguồn ảnh (Antigravity, ImageRouter, Cloudflare, Muse), Antigravity bridge, hàng đợi kịch bản. */
+/* Tài nguyên AI: hàng đợi & thư viện ảnh, nguồn ảnh (Antigravity, ImageRouter, Cloudflare), Antigravity bridge, hàng đợi kịch bản. */
 (function () {
   const { api, esc, fmt, toast, card, dataTable, bindActions, modal, formModal, confirm, badge, infoBox, empty, tabs } = App;
 
@@ -47,7 +47,7 @@
           { name: 'prompt', label: 'Prompt', type: 'textarea', rows: 4, required: true },
           { name: 'negative_prompt', label: 'Không muốn có' },
           { name: 'aspect_ratio', label: 'Khung hình', type: 'select', options: m.ratios, value: '9:16' },
-          { name: 'engine', label: 'Nguồn vẽ', type: 'select', value: 'antigravity', options: [['antigravity', 'Antigravity (hàng đợi agent)'], ['muse', 'Muse'], ['pollinations', 'Pollinations (nhanh)']] },
+          { name: 'engine', label: 'Nguồn vẽ', type: 'select', value: 'antigravity', options: [['antigravity', 'Antigravity (hàng đợi agent)'], ['pollinations', 'Pollinations (nhanh)']] },
           { name: 'batch_size', label: 'Số ảnh', type: 'number', value: 1, min: 1, max: 8 }] });
         if (!v) return;
         await api.post('/api/ai-images/queue', v); toast('Đã đưa vào hàng đợi', 'success'); load();
@@ -86,11 +86,10 @@
   }
 
   async function providersTab(el) {
-    const [ag, ir, cf, mu] = await Promise.all([
+    const [ag, ir, cf] = await Promise.all([
       api.get('/api/ai-images/antigravity-accounts').catch((e) => ({ error: e.message })),
       api.get('/api/ai-images/imagerouter/status').catch((e) => ({ error: e.message })),
       api.get('/api/ai-images/cf-fallback/status').catch((e) => ({ error: e.message })),
-      api.get('/api/ai-images/muse/status').catch((e) => ({ error: e.message })),
     ]);
     const done = ag.completed_24h || {};
     el.innerHTML = `<div class="row">
@@ -99,7 +98,6 @@
       <div class="col-md-4">${infoBox({ label: 'Cloudflare · 24h', value: fmt.num(done.cf_worker), icon: 'cloud', tone: 'warning' })}</div></div>
       <div class="row"><div class="col-lg-6" data-a></div><div class="col-lg-6" data-b></div></div>`;
     el.querySelector('[data-a]').append(card({ title: 'Tài khoản Antigravity', icon: 'person-badge', body: kv(ag.pool || { 'Trạng thái': 'Chưa có dữ liệu quota' }) }));
-    el.querySelector('[data-a]').append(card({ title: 'Muse', icon: 'palette', body: kv(mu) }));
     el.querySelector('[data-b]').append(card({ title: 'ImageRouter (trả phí)', icon: 'signpost-split', body: kv(ir) }));
     el.querySelector('[data-b]').append(card({ title: 'Cloudflare Worker (dự phòng)', icon: 'cloud', body: kv(cf) }));
   }

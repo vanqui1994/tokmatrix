@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -239,15 +240,43 @@ async def _ask_bot(url: str) -> Dict[str, Any]:
         await client.disconnect()
 
 
+def check_native_url(url: str) -> Dict[str, Any]:
+    """Kiểm tra trực tiếp bằng Bot Check nội bộ (kết hợp itemStruct + TikWM NFF + TikTok Studio getPenaltyDetails)."""
+    from bkt_web.routes.stats_routes import _resolve_video_detail
+    m = re.search(r"(?:@([^/?#]+)/video/|/v/)(\d+)", str(url or ""))
+    if not m:
+        vid_m = re.search(r"(\d{15,25})", str(url or ""))
+        username, vid = "", (vid_m.group(1) if vid_m else "")
+    else:
+        username, vid = (m.group(1) or ""), m.group(2)
+    detail = asyncio.run(_resolve_video_detail(video_id=vid, username=username))
+    raw_text = detail.get("telegram_text") or ""
+    orig_url = (detail.get("duplicate") or {}).get("original_url") or ""
+    return {
+        "shadowban": bool((detail.get("shadowban") or {}).get("flagged")),
+        "duplicate": bool((detail.get("duplicate") or {}).get("flagged")),
+        "original_url": orig_url,
+        "views": detail.get("views"),
+        "channel": f"{detail.get('author_nickname') or ''} (@{detail.get('author') or username})".strip(),
+        "raw": raw_text,
+        "detail": detail,
+    }
+
+
 def check_url(url: str) -> Dict[str, Any]:
-    """Telethon nếu đã đăng nhập bằng api_id; không thì Telegram Web (telegram_web_checker)."""
+    """Telethon nếu đã đăng nhập bằng api_id; tiếp theo Telegram Web; nếu chưa đăng nhập thì chạy Bot Check nội bộ."""
     if _creds().get("session"):
         return asyncio.run(_ask_bot(url))
     from bkt_web import telegram_web_checker
-    return telegram_web_checker.check_url(url)
+    if telegram_web_checker.logged_in():
+        return telegram_web_checker.check_url(url)
+    return check_native_url(url)
 
 
 def available() -> bool:
+    # TOKMATRIX_TELEGRAM_DUP_BOT=0: tắt hẳn bot @tiktok_check_video_bot (Autopilot, giao diện và CLI đều coi như không dùng được).
+    if os.environ.get("TOKMATRIX_TELEGRAM_DUP_BOT", "1") == "0":
+        return False
     if _creds().get("session"):
         return True
     try:
@@ -284,17 +313,34 @@ def _ensure_columns(conn) -> None:
         conn.execute("ALTER TABLE video_checks ADD COLUMN original_task_id INTEGER")
 
 
+def _drive_only_countries() -> set[str]:
+    return {x.strip().upper() for x in os.environ.get("TOKMATRIX_DRIVE_ONLY_COUNTRIES", "").split(",") if x.strip()}
+
+
+def _has_channel_country(conn) -> bool:
+    try:
+        return "country" in {r[1] for r in conn.execute("PRAGMA table_info(channels)").fetchall()}
+    except Exception:
+        return False
+
+
 def due_tasks(conn, now: Optional[float] = None, limit: int = 5) -> List[Dict[str, Any]]:
     now = time.time() if now is None else now
     _ensure(conn)
     _ensure_columns(conn)
+    drive_only = sorted(_drive_only_countries())
+    join_c = "LEFT JOIN channels c ON c.id = u.channel_id" if (drive_only and _has_channel_country(conn)) else ""
+    cc_filter = f"AND UPPER(COALESCE(c.country,'')) NOT IN ({','.join('?' for _ in drive_only)})" if join_c else ""
+    params: list[Any] = [int(now - CHECK_DELAY_SECONDS), *(drive_only if join_c else ()), limit]
     rows = conn.execute(
-        """SELECT u.id, u.channel_id, u.result_url FROM upload_tasks u
-           LEFT JOIN video_checks v ON v.task_id = u.id
-           WHERE u.status='SUCCESS' AND u.result_url LIKE '%/video/%' AND COALESCE(u.uploaded_at,0) <= ?
-             AND (v.task_id IS NULL OR (v.checked_at = 0 AND v.attempts < 3))
-           ORDER BY u.uploaded_at LIMIT ?""",
-        (int(now - CHECK_DELAY_SECONDS), limit),
+        f"""SELECT u.id, u.channel_id, u.result_url FROM upload_tasks u
+            {join_c}
+            LEFT JOIN video_checks v ON v.task_id = u.id
+            WHERE u.status='SUCCESS' AND u.result_url LIKE '%/video/%' AND COALESCE(u.uploaded_at,0) <= ?
+              AND (v.task_id IS NULL OR (v.checked_at = 0 AND v.attempts < 3))
+              {cc_filter}
+            ORDER BY u.uploaded_at LIMIT ?""",
+        params,
     ).fetchall()
     return [{"task_id": r[0], "channel_id": r[1], "video_url": r[2]} for r in rows]
 
@@ -321,6 +367,7 @@ def run_once(db_path: Optional[Path] = None, limit: int = 5, asker=None) -> int:
                 time.sleep(CHECK_SPACING_SECONDS)
             conn.execute("INSERT OR IGNORE INTO video_checks(task_id, channel_id, video_url) VALUES(?,?,?)",
                          (task["task_id"], task["channel_id"], task["video_url"]))
+            conn.commit()
             try:
                 result = asker(task["video_url"])
             except Exception as exc:
@@ -394,16 +441,21 @@ def _video_id(url: str) -> str:
 def channels_due(conn, now: Optional[float] = None, limit: int = 5) -> List[Dict[str, Any]]:
     now = time.time() if now is None else now
     conn.executescript(CHANNEL_SCHEMA)
+    drive_only = sorted(_drive_only_countries())
+    use_cc = bool(drive_only and _has_channel_country(conn))
+    cc_filter = f"AND UPPER(COALESCE(c.country,'')) NOT IN ({','.join('?' for _ in drive_only)})" if use_cc else ""
+    params: list[Any] = [*(drive_only if use_cc else ()), int(now - CHECK_DELAY_SECONDS), int(now - CHANNEL_INTERVAL_SECONDS), limit]
     rows = conn.execute(
-        """SELECT u.channel_id, c.username, MAX(COALESCE(u.uploaded_at, u.started_at, 0)) AS last_post,
+        f"""SELECT u.channel_id, c.username, MAX(COALESCE(NULLIF(u.uploaded_at, 0), NULLIF(u.started_at, 0), 0)) AS last_post,
                   COALESCE(k.checked_at, 0) AS checked
            FROM upload_tasks u JOIN channels c ON c.id = u.channel_id
            LEFT JOIN channel_checks k ON k.channel_id = u.channel_id
            WHERE u.status IN ('SUCCESS','NEEDS_CHECK') AND COALESCE(c.username,'') <> ''
+             {cc_filter}
            GROUP BY u.channel_id
            HAVING last_post <= ? AND (checked < last_post OR checked <= ?)
            ORDER BY (checked < last_post) DESC, checked ASC LIMIT ?""",
-        (int(now - CHECK_DELAY_SECONDS), int(now - CHANNEL_INTERVAL_SECONDS), limit),
+        params,
     ).fetchall()
     return [{"channel_id": r[0], "username": r[1], "last_post": r[2], "checked_at": r[3]} for r in rows]
 
@@ -536,7 +588,11 @@ def start_background(limit: int = 5) -> bool:
 
     def work():
         try:
-            run_channels_once(limit=limit)
+            from bkt_web import telegram_web_checker
+            if telegram_web_checker.logged_in():
+                run_channels_once(limit=limit)
+            else:
+                run_once(limit=limit)
         except Exception as exc:
             print(f"[tiktok_dup_bot] lỗi: {type(exc).__name__}: {exc}", flush=True)
 

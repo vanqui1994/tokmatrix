@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Auto Clone TikTok trên Android (Không cần cáp)</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --txt: #f8fafc; --mut: #94a3b8; --pri: #3b82f6; --ok: #10b981; --warn: #f59e0b; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--txt); padding: 18px 14px 40px; line-height: 1.55; }
+    .wrap { max-width: 560px; margin: 0 auto; }
+    h1 { font-size: 1.35rem; margin: 0 0 6px; }
+    .sub { color: var(--mut); font-size: .92rem; margin: 0 0 18px; }
+    .card { background: var(--card); border: 1px solid rgba(255,255,255,.08); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+    .step { display: inline-block; background: rgba(59,130,246,.2); color: #93c5fd; font-weight: 700; font-size: .78rem; padding: 2px 9px; border-radius: 999px; margin-bottom: 8px; }
+    h2 { font-size: 1.05rem; margin: 0 0 8px; }
+    p, li { font-size: .92rem; color: #e2e8f0; margin: 6px 0; }
+    ul { padding-left: 18px; margin: 6px 0; }
+    .btn { display: block; width: 100%; text-align: center; text-decoration: none; border: 0; border-radius: 10px; padding: 13px 14px; font-weight: 700; font-size: .96rem; cursor: pointer; margin-top: 10px; }
+    .btn-pri { background: var(--pri); color: #fff; }
+    .btn-ok { background: var(--ok); color: #052e16; }
+    .btn-out { background: transparent; color: #93c5fd; border: 1px solid rgba(147,197,253,.4); }
+    .note { background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.35); color: #fde68a; border-radius: 10px; padding: 11px 12px; font-size: .86rem; margin-top: 10px; }
+    #copy-msg { font-size: .86rem; color: #6ee7b7; margin-top: 8px; min-height: 1.2em; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Auto Clone TikTok trên Android</h1>
+    <p class="sub">Chạy trực tiếp 100% ngay trên điện thoại — không cần cắm cáp, không cần máy tính, không cần Root.</p>
+
+    <div class="card">
+      <span class="step">Bước 1</span>
+      <h2>Cài AutoJs6 (trình chạy tự động miễn phí)</h2>
+      <p>Tải bản APK mới nhất của <b>AutoJs6</b> từ GitHub chính chủ, cài đặt rồi mở ứng dụng và bật đủ 2 quyền:</p>
+      <ul>
+        <li><b>Dịch vụ Trợ năng (Accessibility Service)</b> → Bật cho <b>AutoJs6</b>.</li>
+        <li><b>Hiển thị trên ứng dụng khác (Display over other apps)</b> → Cho phép.</li>
+      </ul>
+      <a class="btn btn-pri" href="https://github.com/SuperMonster003/AutoJs6/releases/latest" target="_blank" rel="noopener">Mở trang tải AutoJs6 APK (GitHub)</a>
+    </div>
+
+    <div class="card">
+      <span class="step">Bước 2</span>
+      <h2>Nạp script tự động Clone TikTok</h2>
+      <p>Chọn 1 trong 2 cách (nhanh nhất là tải file rồi mở/import vào AutoJs6, hoặc bấm Copy rồi dán vào tệp mới trong AutoJs6):</p>
+      <a class="btn btn-ok" href="/static/tiktok_parallel_cloner.js" download="tiktok_parallel_cloner.js">Tải file tiktok_parallel_cloner.js</a>
+      <button type="button" class="btn btn-out" id="btn-copy">Copy toàn bộ mã script (1 chạm)</button>
+      <div id="copy-msg"></div>
+    </div>
+
+    <div class="card">
+      <span class="step">Bước 3</span>
+      <h2>Bấm Chạy (▶) trong AutoJs6</h2>
+      <ul>
+        <li>Script tự nhận diện <b>TikTok</b> và app clone đã cài (<b>Parallel Space</b>, <b>Multi Parallel</b>, <b>Clone App</b>, <b>Super Clone</b>).</li>
+        <li>Hỏi số lượng bản clone, tiền tố đặt tên (<code>TikTok #1, #2...</code>), tạo lối tắt màn hình chính.</li>
+        <li>Tự động bấm cấp quyền, bỏ chọn app rác, nhân bản lặp lại và <b>tự dừng + rung máy ngay nếu gặp CAPTCHA</b>.</li>
+      </ul>
+      <div class="note">
+        <b>Lưu ý quan trọng:</b> Bản <b>Parallel Space (LBE)</b> gốc chỉ tạo được tối đa <b>1 bản clone/app</b>. Nếu bạn muốn tạo <b>5–20+ bản TikTok</b> chạy song song trên 1 máy, hãy cài thêm <b>Multi Parallel</b> hoặc <b>Clone App</b> trên CH Play — script tự nhận diện và chạy vòng lặp 1..N. Trên máy Xiaomi/OPPO nên khoá app AutoJs6 trong màn hình đa nhiệm để hệ thống không tự tắt quyền Trợ năng.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById('btn-copy').addEventListener('click', async function () {
+      const msg = document.getElementById('copy-msg');
+      msg.textContent = 'Đang tải mã script...';
+      try {
+        const res = await fetch('/static/tiktok_parallel_cloner.js');
+        const code = await res.text();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(code);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = code;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        msg.textContent = 'Đã copy toàn bộ script! Mở AutoJs6 → bấm (+) → Tệp → Dán → bấm Chạy (▶).';
+      } catch (e) {
+        msg.textContent = 'Không copy tự động được — hãy bấm nút Tải file ở trên.';
+      }
+    });
+  </script>
+</body>
+</html>

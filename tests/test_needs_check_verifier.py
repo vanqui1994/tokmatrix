@@ -118,6 +118,18 @@ class VerifyOnceTests(unittest.TestCase):
             v.verify_once(10, self.db)
         self.assertEqual(self.task()["verify_attempts"], 1)
 
+    def test_fallback_to_cached_channel_videos_when_chocode_fails(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO settings VALUES ('needs_check_auto_confirm', 'true')")
+            conn.execute("CREATE TABLE channel_videos (channel_id INTEGER, video_id TEXT, create_time INTEGER, desc TEXT)")
+            conn.execute("INSERT INTO channel_videos VALUES (1, '7499', ?, 'Mèo con dễ thương #cat #cute')", (CLICKED + 45,))
+        with mock.patch.object(v.chocode_tiktok, "fetch_channel_videos", side_effect=RuntimeError("mock data")):
+            res = v.verify_once(10, self.db)
+        self.assertEqual(res["matches"], 1)
+        t = self.task()
+        self.assertEqual(t["status"], "SUCCESS")
+        self.assertEqual(t["published_video_id"], "7499")
+
 
 class IsolationTests(unittest.TestCase):
     def test_never_imports_publisher(self):

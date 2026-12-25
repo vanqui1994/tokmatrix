@@ -25,11 +25,9 @@ from pydantic import BaseModel
 try:
     from bkt_web.db_utils import connect_db
     from bkt_web import cf_image_fallback
-    from bkt_web import muse_image
 except ImportError:  # chạy trực tiếp trong thư mục bkt_web
     from db_utils import connect_db
     import cf_image_fallback
-    import muse_image
 
 image_router = APIRouter(prefix="/api/ai-images", tags=["ai_images"])
 
@@ -441,19 +439,6 @@ def start_image_queue_worker() -> None:
         QUEUE_THREAD.start()
     _start_bridge_worker()
     cf_image_fallback.start()
-    muse_image.start()
-    try:
-        from bkt_web import muse_film, muse_remake
-    except ImportError:
-        import muse_film
-        import muse_remake
-    muse_film.start()
-    muse_remake.start()
-    try:
-        from bkt_web import pov_channel
-    except ImportError:
-        import pov_channel
-    pov_channel.start()
     try:
         from bkt_web import mascot_channel
     except ImportError:
@@ -467,7 +452,6 @@ def stop_image_queue_worker() -> None:
         QUEUE_THREAD.join(timeout=5)
     _stop_bridge_worker()
     cf_image_fallback.stop()
-    muse_image.stop()
 
 
 # -------------------------------------------------- Bridge Auto Worker
@@ -625,9 +609,50 @@ Bridge watcher sẽ tự kiểm tra ảnh, chép vào Thư viện TokMatrix và 
     return True
 
 
+def _bridge_archive_inbox_task(task_id: str, dirs: Optional[Dict[str, Path]] = None) -> None:
+    """Cất file .json/.md còn sót trong inbox sang archive khi task đã xong/lỗi/bị xoá."""
+    dirs = dirs or _bridge_dirs()
+    for suffix in (".json", ".md"):
+        req_file = dirs["inbox"] / f"{task_id}{suffix}"
+        if req_file.exists():
+            dest = dirs["archive"] / req_file.name
+            if dest.exists():
+                dest = dirs["archive"] / f"{task_id}-{int(time.time())}{suffix}"
+            shutil.move(str(req_file), dest)
+
+
+def _bridge_prune_inbox(dirs: Optional[Dict[str, Path]] = None) -> None:
+    """Dọn các gói task trong inbox mà DB đã xoá hoặc đã ở trạng thái completed/failed."""
+    dirs = dirs or _bridge_dirs()
+    if not dirs["inbox"].exists():
+        return
+    stems = sorted({
+        p.stem for p in dirs["inbox"].iterdir()
+        if p.is_file() and p.suffix.lower() in (".md", ".json") and not p.name.startswith(".")
+    })
+    if not stems:
+        return
+    conn = _db()
+    try:
+        marks = ",".join("?" * len(stems))
+        rows = dict(conn.execute(
+            f"SELECT id, status FROM image_queue WHERE id IN ({marks})", stems
+        ).fetchall())
+    finally:
+        conn.close()
+    for tid in stems:
+        st = rows.get(tid)
+        if st is None or st in ("completed", "failed"):
+            _bridge_archive_inbox_task(tid, dirs)
+
+
 def _bridge_auto_import() -> None:
     """Quét outbox, thấy ảnh thì import vào Thư viện + đóng task."""
     dirs = _bridge_dirs()
+    try:
+        _bridge_prune_inbox(dirs)
+    except Exception:
+        pass
 
     if not dirs["outbox"].exists():
         return
@@ -654,13 +679,19 @@ def _bridge_auto_import() -> None:
             finally:
                 conn.close()
 
+            # Ảnh do dự phòng (cf_image_fallback: ImageRouter hoặc Cloudflare Worker) vẽ có file đánh dấu đi kèm.
+            marker_path = dirs["outbox"] / f"{task_id}.cf.json"
             if not row:
+                # Task đã bị xoá khỏi image_queue: cất cả ảnh outbox lẫn gói inbox sang archive để bridge không vẽ lặp.
+                orphan_path = dirs["archive"] / f"{task_id}-orphan-{int(time.time())}{image_path.suffix.lower()}"
+                shutil.move(str(image_path), orphan_path)
+                if marker_path.exists():
+                    shutil.move(str(marker_path), dirs["archive"] / f"{task_id}-orphan-{int(time.time())}.cf.json")
+                _bridge_archive_inbox_task(task_id, dirs)
                 continue
             task = _queue_row_to_dict(row)
             if task.get("engine") not in EXTERNAL_ENGINES:
                 continue
-            # Ảnh do dự phòng (cf_image_fallback: ImageRouter hoặc Cloudflare Worker) vẽ có file đánh dấu đi kèm.
-            marker_path = dirs["outbox"] / f"{task_id}.cf.json"
             fallback = cf_image_fallback.read_marker(marker_path)
             if task.get("status") == "completed":
                 # Agent vẽ lại task đã xong (chạy chồng hoặc sau restart): cất
@@ -670,6 +701,7 @@ def _bridge_auto_import() -> None:
                 shutil.move(str(image_path), dup_path)
                 if marker_path.exists():
                     shutil.move(str(marker_path), dirs["archive"] / f"{task_id}-dup-{int(time.time())}.cf.json")
+                _bridge_archive_inbox_task(task_id, dirs)
                 continue
 
             # Chép ảnh vào thư viện
@@ -999,12 +1031,6 @@ def cf_fallback_status():
     return cf_image_fallback.status()
 
 
-@image_router.get("/muse/status")
-def muse_status():
-    """Engine muse (muse.ai qua Chrome CDP): Chrome có chạy, worker, ảnh xong/lỗi, lỗi gần nhất."""
-    return muse_image.status()
-
-
 @image_router.get("/imagerouter/status")
 def imagerouter_status(credits: bool = True):
     """Dự phòng ImageRouter: model, chi tiêu hôm nay so với trần, credit còn lại của tài khoản."""
@@ -1058,6 +1084,7 @@ def delete_queue_item(task_id: str):
             raise HTTPException(status_code=404, detail="Không tìm thấy task")
     finally:
         conn.close()
+    _bridge_archive_inbox_task(task_id)
     return {"success": True, "message": "Đã xoá yêu cầu khỏi hàng đợi"}
 
 
@@ -1132,6 +1159,8 @@ def fail_external_queue_item(task_id: str, req: FailQueueItemRequest):
             raise HTTPException(status_code=404, detail="Không tìm thấy task Antigravity")
     finally:
         conn.close()
+    if status == "failed":
+        _bridge_archive_inbox_task(task_id)
     return {"success": True, "status": status, "message": "Đã cập nhật lỗi từ Antigravity IDE"}
 
 

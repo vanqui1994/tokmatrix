@@ -20,11 +20,12 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import requests
+
 try:
-    from bkt_web import multi_downloader, muse_remake, source_remake
+    from bkt_web import multi_downloader, source_remake
 except ImportError:  # chạy trong thư mục bkt_web
     import multi_downloader
-    import muse_remake
     import source_remake
 
 HERE = Path(__file__).resolve().parent
@@ -79,19 +80,36 @@ def matrix_channel_for(account_id: int) -> str:
     return mapping.get("matrix_channel_id") or ""
 
 
+def _account_names() -> Dict[int, str]:
+    with sqlite3.connect(str(CHANNELS_DB), timeout=30) as c:
+        return {r[0]: (r[1] or f"#{r[0]}") for r in c.execute("SELECT id, username FROM channels")}
+
+
+def _download(v: Dict[str, Any], work: Path) -> Path:
+    out = work / "source.mp4"
+    if out.is_file() and out.stat().st_size > 10000:
+        return out
+    item = multi_downloader.resolve_kuaishou(v["url"])
+    with requests.get(item["play_url"], stream=True, timeout=60,
+                      headers={"Referer": "https://www.kuaishou.com/", "User-Agent": "Mozilla/5.0"}) as r:
+        r.raise_for_status()
+        tmp = out.with_suffix(".part")
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    tmp.replace(out)
+    return out
+
+
 def add_source(profile_url: str, account_id: int, per_day: int = 3, matrix_channel_id: str = "") -> Dict[str, Any]:
     url = multi_downloader.kuaishou_profile_url(profile_url)
     if not url:
         raise ValueError("Cần link profile Kuaishou: https://www.kuaishou.com/profile/… hoặc link chia sẻ profile v.kuaishou.com/…")
     if not re.search(r"/profile/3x[0-9a-z]{8,}$", url):
-        # 06/10: link chia sẻ của tài khoản livestream dẫn tới /profile/<tên người dùng> (WWY13929, Yangliangliyu, ndzx2020):
-        # trang chuyển hướng vòng lặp, không trả video và làm treo Chrome Kuaishou dùng chung với Kuaishou → Muse.
         raise ValueError("Profile phải có mã dạng 3x… (www.kuaishou.com/profile/3x…); link này dẫn tới tên người dùng "
                          "của tài khoản livestream, không quét được video")
-    if account_id not in muse_remake._account_names():
+    if account_id not in _account_names():
         raise ValueError("Không có tài khoản TikTok này")
-    if any(s["profile_url"] == url or s["channel_id"] == account_id for s in muse_remake.sources()):
-        raise ValueError("Profile hoặc tài khoản này đã có nguồn Kuaishou → Muse (một profile ↔ một tài khoản)")
     matrix = matrix_channel_id or matrix_channel_for(account_id)
     if not matrix:
         raise ValueError("Tài khoản chưa gắn kênh Matrix — cần kênh Matrix dùng được engine vector (ngôn ngữ, niche, giọng)")
@@ -138,10 +156,22 @@ def scan(source: Dict[str, Any]) -> int:
     return added
 
 
+def _channel_inactive(channel_id: int, conn=None) -> bool:
+    from contextlib import closing
+    from bkt_web import account_pacing
+
+    if conn is not None:
+        return account_pacing.is_channel_inactive(channel_id, conn)
+    with closing(sqlite3.connect(str(CHANNELS_DB), timeout=30)) as c:
+        return account_pacing.is_channel_inactive(channel_id, c)
+
+
 def _start_due(now: float) -> None:
     """Video `available` mới nhất → `queued`, tới hết hạn mức 24 giờ của từng nguồn."""
     with _conn() as c:
         for s in c.execute("SELECT * FROM sources WHERE enabled=1").fetchall():
+            if _channel_inactive(s["channel_id"]):
+                continue
             used = c.execute("SELECT COUNT(*) FROM videos WHERE source_id=? AND started>=?", (s["id"], now - 86400)).fetchone()[0]
             for v in c.execute("SELECT id FROM videos WHERE source_id=? AND status='available' ORDER BY posted DESC, id ASC LIMIT ?",
                                (s["id"], max(0, s["per_day"] - used))).fetchall():
@@ -166,6 +196,8 @@ def _enqueue(v: Dict[str, Any], s: Dict[str, Any], final: Path, caption: str) ->
         row = c.execute("SELECT id FROM upload_tasks WHERE run_id=? AND channel_id=?", (run_id, s["channel_id"])).fetchone()
         if row:
             return int(row[0])
+        if _channel_inactive(s["channel_id"], c):
+            raise ValueError("Kênh đã ở THÙNG RÁC/DIE — ngừng xếp lịch")
         slot = scheduler.next_slot(s["channel_id"]) or int(time.time()) + 3600
         cur = c.execute("INSERT INTO upload_tasks(channel_id, video_path, caption, hashtags, schedule_time, status, created_at, "
                         "ai_generated, run_id) VALUES (?,?,?,?,?,'QUEUED',?,0,?)",
@@ -176,11 +208,14 @@ def _enqueue(v: Dict[str, Any], s: Dict[str, Any], final: Path, caption: str) ->
 
 def step(v: Dict[str, Any], s: Dict[str, Any], now: float) -> None:
     """Đẩy một video đi tiếp một bước (gọi lặp lại mỗi nhịp; mọi bước đều làm lại được)."""
+    if v["status"] == "queued" and _channel_inactive(s["channel_id"]):
+        _update(v["id"], status="skipped_inactive", error="Kênh đã ở THÙNG RÁC/DIE — ngừng xếp lịch")
+        return
     work = BASE / str(v["id"])
     work.mkdir(parents=True, exist_ok=True)
     if v["status"] == "queued":
         try:
-            src = muse_remake._download(v, work)
+            src = _download(v, work)
             job = source_remake.create(str(src), s["matrix_channel_id"], title="", source_url=v["url"])
             _update(v["id"], status="making", job_id=job["id"], error="")
         except Exception as e:  # noqa: BLE001
@@ -193,6 +228,9 @@ def step(v: Dict[str, Any], s: Dict[str, Any], now: float) -> None:
         _update(v["id"], status="error", error=str(job.get("error") or "")[:600], attempts=v["attempts"] + 1)
         return
     if job.get("status") != "done" or not job.get("output"):
+        return
+    if _channel_inactive(s["channel_id"]):
+        _update(v["id"], status="skipped_inactive", error="Kênh đã ở THÙNG RÁC/DIE — ngừng xếp lịch")
         return
     final = work / "final.mp4"
     shutil.copy2(job["output"], final)
@@ -219,7 +257,7 @@ def tick(now: Optional[float] = None) -> None:
     now = now or time.time()
     srcs = {s["id"]: s for s in sources()}
     for s in srcs.values():
-        if s["enabled"] and now - s["last_scan"] >= SCAN_HOURS * 3600:
+        if s["enabled"] and now - s["last_scan"] >= SCAN_HOURS * 3600 and not _channel_inactive(s["channel_id"]):
             scan(s)
     _start_due(now)
     retry_errors(now)
@@ -240,12 +278,75 @@ def _loop() -> None:
         time.sleep(TICK)
 
 
+def videos(source_id: Optional[int] = None, limit: int = 120) -> List[Dict[str, Any]]:
+    srcs = {s["id"]: s for s in sources()}
+    names = _account_names()
+    with _conn() as c:
+        if source_id:
+            rows = [dict(r) for r in c.execute("SELECT * FROM videos WHERE source_id=? ORDER BY CASE status WHEN 'making' THEN 0 WHEN 'queued' THEN 1 WHEN 'error' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, updated DESC, id DESC LIMIT ?", (source_id, limit))]
+        else:
+            rows = [dict(r) for r in c.execute("SELECT * FROM videos ORDER BY CASE status WHEN 'making' THEN 0 WHEN 'queued' THEN 1 WHEN 'error' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, updated DESC, id DESC LIMIT ?", (limit,))]
+    for r in rows:
+        s = srcs.get(r["source_id"]) or {}
+        r["channel_id"] = s.get("channel_id")
+        r["account_name"] = names.get(s.get("channel_id"), f"#{s.get('channel_id')}") if s.get("channel_id") else ""
+        r["matrix_channel_id"] = s.get("matrix_channel_id", "")
+        r["profile_url"] = s.get("profile_url", "")
+        if r.get("job_id"):
+            try:
+                job = source_remake.load(r["job_id"])
+                r["job"] = {
+                    "id": job.get("id"),
+                    "status": job.get("status"),
+                    "step": job.get("step", ""),
+                    "title": job.get("title", ""),
+                    "language": job.get("language", ""),
+                    "niche": job.get("niche", ""),
+                    "gaps": job.get("gaps") or [],
+                    "lines_count": len(job.get("lines") or []),
+                    "error": job.get("error", ""),
+                    "has_output": bool(job.get("output") and Path(job["output"]).is_file()),
+                }
+            except Exception:  # noqa: BLE001
+                r["job"] = None
+        else:
+            r["job"] = None
+        r["has_final"] = bool(r.get("output") and Path(r["output"]).is_file())
+    return rows
+
+
+def retry_video(vid: int, rerender_only: bool = False) -> Dict[str, Any]:
+    now = int(time.time())
+    with _conn() as c:
+        row = c.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
+        if not row:
+            raise ValueError("Không tìm thấy video này")
+        v = dict(row)
+        if v.get("job_id"):
+            try:
+                source_remake.retry(v["job_id"], rerender_only=rerender_only)
+                c.execute("UPDATE videos SET status='making', error='', updated=? WHERE id=?", (now, vid))
+                return {"id": vid, "status": "making", "job_id": v["job_id"]}
+            except Exception:  # noqa: BLE001
+                pass
+        c.execute("UPDATE videos SET status='queued', error='', started=?, updated=? WHERE id=?", (now, now, vid))
+        return {"id": vid, "status": "queued"}
+
+
 def start() -> None:
     global _thread
     with _lock:
+        source_remake.start()  # luồng dựng vector của source_remake (server chưa tự bật)
+        try:
+            try:
+                from bkt_web import vector_learner
+            except ImportError:
+                import vector_learner
+            vector_learner.start()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[vector-learner] start: {exc}")
         if _thread and _thread.is_alive():
             return
-        source_remake.start()  # luồng dựng vector của source_remake (server chưa tự bật)
         _thread = threading.Thread(target=_loop, name="kuaishou-vector", daemon=True)
         _thread.start()
 
@@ -254,3 +355,4 @@ def status() -> Dict[str, Any]:
     with _conn() as c:
         counts = {k: n for k, n in c.execute("SELECT status, COUNT(*) FROM videos GROUP BY status")}
     return {"running": bool(_thread and _thread.is_alive()), "videos": counts, "sources": len(sources())}
+

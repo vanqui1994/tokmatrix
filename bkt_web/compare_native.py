@@ -31,7 +31,7 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import APIRouter, Request
@@ -349,27 +349,63 @@ _TITLE_KEYS = (
 )
 
 
-def video_lang_title(slug: str) -> Dict[str, str]:
+_UNSET = object()
+
+
+def video_lang_title(
+    slug: str,
+    *,
+    meta: Any = _UNSET,
+    spec: Any = _UNSET,
+    brief: Any = _UNSET,
+    html: Any = _UNSET,
+) -> Dict[str, str]:
     """Ngôn ngữ và tiêu đề hiển thị thật của video (không đoán từ chuỗi con của slug).
 
     Ngôn ngữ ưu tiên khai báo (spec/meta/config) rồi mới đến VIDEO_LANG, BRIEF, đuôi slug
     và cuối cùng <html lang> — vài template ghi cứng lang="en" trong HTML.
     """
     d = _video_dir(slug)
-    meta, spec = read_json(d / "meta.json"), read_json(d / "spec.json")
-    brief = read_text(d / "BRIEF.md")
+    if meta is _UNSET:
+        meta = read_json(d / "meta.json")
+    if spec is _UNSET:
+        spec = read_json(d / "spec.json")
+    if brief is _UNSET:
+        brief = read_text(d / "BRIEF.md")
     fm = frontmatter(brief)
-    vo = read_text(d / "scripts" / "generate-vo.mjs") or ""
-    html = read_text(d / "index.html") or ""
-    vo_lang = re.search(r'const VIDEO_LANG = "([a-z]{2})"', vo)
-    html_lang = re.search(r"<html[^>]+lang=[\"']([a-z]{2,5})[\"']", html, re.I)
     tail = slug.rsplit("-", 1)[-1]
-    candidates = [g(spec, "lang"), g(meta, "lang"), *(g(meta, k, "lang") for k, _ in _TITLE_KEYS),
-                  *(g(spec, k, "lang") for k, _ in _TITLE_KEYS), vo_lang and vo_lang.group(1), fm.get("language"),
-                  tail if tail in _LANGS else None, html_lang and html_lang.group(1)]
-    lang = next((c[:2] for c in candidates if isinstance(c, str) and c[:2] in _LANGS), "en")
 
-    if detect_video_type(slug, meta, spec, html, brief) == "compare":
+    # Xét các nguồn ngôn ngữ có sẵn trong spec/meta/BRIEF/slug trước khi đọc generate-vo.mjs hay index.html
+    fast_candidates = [
+        g(spec, "lang"),
+        g(meta, "lang"),
+        *(g(meta, k, "lang") for k, _ in _TITLE_KEYS),
+        *(g(spec, k, "lang") for k, _ in _TITLE_KEYS),
+    ]
+    lang = next((c[:2] for c in fast_candidates if isinstance(c, str) and c[:2] in _LANGS), None)
+    if not lang:
+        vo = read_text(d / "scripts" / "generate-vo.mjs") or ""
+        vo_lang = re.search(r'const VIDEO_LANG = "([a-z]{2})"', vo)
+        mid_candidates = [
+            vo_lang and vo_lang.group(1),
+            fm.get("language"),
+            tail if tail in _LANGS else None,
+        ]
+        lang = next((c[:2] for c in mid_candidates if isinstance(c, str) and c[:2] in _LANGS), None)
+    if not lang:
+        if html is _UNSET:
+            html = read_text(d / "index.html")
+        html_lang = re.search(r"<html[^>]+lang=[\"']([a-z]{2,5})[\"']", html or "", re.I)
+        h_cand = html_lang and html_lang.group(1)
+        lang = h_cand[:2] if isinstance(h_cand, str) and h_cand[:2] in _LANGS else "en"
+
+    # Chỉ đọc index.html nếu detect_video_type chưa phân định được từ spec/meta/slug/brief
+    vtype = detect_video_type(slug, meta, spec, None if html is _UNSET else html, brief)
+    if vtype == "compare" and html is _UNSET:
+        html = read_text(d / "index.html")
+        vtype = detect_video_type(slug, meta, spec, html, brief)
+
+    if vtype == "compare":
         # meta.name của compare không tin được ("comparison-video", slug…): lấy 2 vế so sánh.
         left, right = g(spec, "labelLeft"), g(spec, "labelRight")
         if not (left and right) and "-vs-" in slug:
@@ -454,20 +490,108 @@ def detect_video_type_for_slug(slug: str) -> str:
     )
 
 
+def _mtime_ns(p: Path) -> int:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _has_poster_file(d: Path) -> bool:
+    for rel in (
+        "assets/images/scene-1.jpg",
+        "assets/images/scene-1.png",
+        "renders/poster.jpg",
+        "renders/poster.png",
+    ):
+        if (d / rel).is_file():
+            return True
+    img_dir = d / "assets" / "images"
+    if img_dir.is_dir():
+        try:
+            return any(p.suffix.lower() == ".jpg" and p.is_file() for p in img_dir.iterdir())
+        except OSError:
+            return False
+    return False
+
+
+def _summary_cache_key(d: Path) -> tuple:
+    return (
+        str(d),
+        _mtime_ns(d),
+        _mtime_ns(d / "meta.json"),
+        _mtime_ns(d / "spec.json"),
+        _mtime_ns(d / "renders"),
+        _mtime_ns(d / "assets" / "images"),
+    )
+
+
+_SUMMARY_CACHE: Dict[str, Tuple[tuple, Dict[str, Any]]] = {}
+_SUMMARY_CACHE_LOADED_DIR: Optional[str] = None
+_SUMMARY_CACHE_DIRTY: bool = False
+
+
+def _load_summary_disk_cache() -> None:
+    global _SUMMARY_CACHE_LOADED_DIR
+    dir_key = str(VIDEOS_DIR)
+    if _SUMMARY_CACHE_LOADED_DIR == dir_key:
+        return
+    _SUMMARY_CACHE_LOADED_DIR = dir_key
+    data = read_json(VIDEOS_DIR / ".summary_cache.json")
+    if isinstance(data, dict):
+        for k, entry in data.items():
+            if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], list) and isinstance(entry[1], dict):
+                _SUMMARY_CACHE[k] = (tuple(entry[0]), entry[1])
+
+
+def _save_summary_disk_cache() -> None:
+    global _SUMMARY_CACHE_DIRTY
+    _SUMMARY_CACHE_DIRTY = False
+    if not VIDEOS_DIR.is_dir():
+        return
+    prefix = str(VIDEOS_DIR)
+    tmp = VIDEOS_DIR / ".summary_cache.json.tmp"
+    try:
+        payload = {k: [list(v[0]), v[1]] for k, v in _SUMMARY_CACHE.items() if k.startswith(prefix)}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(VIDEOS_DIR / ".summary_cache.json")
+    except OSError:
+        pass
+
+
 async def video_summary(slug: str) -> Dict[str, Any]:
+    global _SUMMARY_CACHE_DIRTY
+    _load_summary_disk_cache()
     d = _video_dir(slug)
+    ckey = _summary_cache_key(d)
+    cached = _SUMMARY_CACHE.get(str(d))
+    if cached and cached[0] == ckey:
+        return dict(cached[1])
+
     brief = read_text(d / "BRIEF.md")
-    html = read_text(d / "index.html")
+    meta = read_json(d / "meta.json")
+    spec = read_json(d / "spec.json")
     durations_assets = read_json(d / "assets" / "vo" / "durations.json")
     durations_scripts = read_json(d / "scripts" / "durations.json")
-    meta = read_json(d / "meta.json")
     fm = frontmatter(brief)
+
+    html: Any = _UNSET
+
+    def get_html() -> Optional[str]:
+        nonlocal html
+        if html is _UNSET:
+            html = read_text(d / "index.html")
+        return html
 
     # Cùng thứ tự với video_lang_title: khai báo (spec/meta/config) trước, <html lang> sau cùng —
     # vài template ghi cứng lang (science: "vi") nên video tiếng Đức từng bị gắn cờ Việt.
-    lang_title = video_lang_title(slug)
-    dur_match = re.search(r"const (?:ROOT|TOTAL)_DURATION = ([\d.]+);", html or "")
-    duration = _num(nn(g(meta, "duration"), dur_match.group(1) if dur_match else None, nn(g(durations_scripts, "rootDuration"), 0)))
+    lang_title = video_lang_title(slug, meta=meta, spec=spec, brief=brief, html=html)
+    meta_dur = g(meta, "duration")
+    if meta_dur is not None:
+        duration = _num(meta_dur)
+    else:
+        dur_match = re.search(r"const (?:ROOT|TOTAL)_DURATION = ([\d.]+);", get_html() or "")
+        duration = _num(nn(dur_match.group(1) if dur_match else None, nn(g(durations_scripts, "rootDuration"), 0)))
     render = latest_render(d / "renders")
 
     created_at = g(meta, "createdAt")
@@ -502,7 +626,7 @@ async def video_summary(slug: str) -> Dict[str, Any]:
                 break
         else:
             for pattern in (r"const ITEMS = (\[[\s\S]*?\]);", r"const SCENES = (\[[\s\S]*?\]);", r"const DIALOGUES = (\[[\s\S]*?\]);"):
-                arr = parse_const_array(html, pattern)
+                arr = parse_const_array(get_html(), pattern)
                 if arr:
                     lines_count = len(arr)
                     break
@@ -514,9 +638,13 @@ async def video_summary(slug: str) -> Dict[str, Any]:
                         lines_count = len(seq)
                         break
 
-    return {
+    vtype = detect_video_type(slug, meta, spec, None if html is _UNSET else html, brief)
+    if vtype == "compare" and html is _UNSET:
+        vtype = detect_video_type(slug, meta, spec, get_html(), brief)
+
+    out = {
         "slug": slug,
-        "type": detect_video_type(slug, meta, read_json(d / "spec.json"), html, brief),
+        "type": vtype,
         "title": lang_title["title"],
         "lang": lang_title["lang"],
         "duration": duration,
@@ -524,10 +652,14 @@ async def video_summary(slug: str) -> Dict[str, Any]:
         "message": fm.get("message", ""),
         "hasRender": bool(render),
         "render": render,
+        "hasPoster": _has_poster_file(d),
         "hasSnapshot": (d / "snapshots" / "contact-sheet.jpg").exists(),
         "imagesPending": len(pending_images(slug)),
         "createdAt": created_at or to_iso(time.time()),
     }
+    _SUMMARY_CACHE[str(d)] = (ckey, dict(out))
+    _SUMMARY_CACHE_DIRTY = True
+    return out
 
 
 BEATS_20 = [
@@ -1461,10 +1593,28 @@ async def api_audio_sfx_file(effect: str):
 # ---------------------------------------------------------------------------
 # Routes: video
 # ---------------------------------------------------------------------------
+_VIDEOS_LIST_CACHE: Dict[str, Any] = {"dir": "", "mtime": 0, "at": 0.0, "items": []}
+
+
 @compare_native_router.get("/api/videos")
 async def api_videos():
+    now = time.monotonic()
+    vdir_str = str(VIDEOS_DIR)
+    vdir_mtime = _mtime_ns(VIDEOS_DIR)
+    if (
+        not _SUMMARY_CACHE_DIRTY
+        and _VIDEOS_LIST_CACHE["dir"] == vdir_str
+        and _VIDEOS_LIST_CACHE["mtime"] == vdir_mtime
+        and (now - _VIDEOS_LIST_CACHE["at"]) < 3.0
+        and _VIDEOS_LIST_CACHE["items"]
+    ):
+        return _VIDEOS_LIST_CACHE["items"]
     summaries = [await video_summary(slug) for slug in list_slugs() if safe_slug(slug)]
+    if _SUMMARY_CACHE_DIRTY:
+        _save_summary_disk_cache()
+        vdir_mtime = _mtime_ns(VIDEOS_DIR)
     summaries.sort(key=lambda v: iso_ts(v.get("createdAt")), reverse=True)
+    _VIDEOS_LIST_CACHE.update({"dir": vdir_str, "mtime": vdir_mtime, "at": time.monotonic(), "items": summaries})
     return summaries
 
 
@@ -2024,6 +2174,7 @@ def auto_assign_all() -> Dict[str, Dict[str, int]]:
             print(f"[image-autoassign] {slug}: gán {res['assigned']} ảnh, xin lại {res['retried']}, còn chờ {res['waiting']}")
             if res["assigned"]:
                 _render_if_publish_waiting(slug)
+        time.sleep(0.002)
     return done
 
 

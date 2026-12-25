@@ -75,6 +75,9 @@ EVENT_LABELS = {
     "upload_success": "📤 đăng thành công",
     "upload_needs_check": "⚠️ cần kiểm tra",
     "upload_error": "❌ đăng lỗi",
+    "channel_bkt": "🎉 kênh đạt BKT",
+    "channel_die": "💀 kênh DIE",
+    "channel_near_bkt": "🚀 kênh sắp BKT",
 }
 
 _TOKEN_RE = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b")
@@ -83,9 +86,24 @@ _SECRET_RE = re.compile(r"(?i)\b(sessionid|sid_tt|sid_guard|cookie|token|passwor
 
 # ------------------------------------------------------------------ DB
 
+_ENSURED_DBS: set[tuple[str, int]] = set()
+
+
 def _conn() -> sqlite3.Connection:
     conn = connect_db(DB_PATH)
-    ensure_tables(conn)
+    try:
+        st = os.stat(DB_PATH)
+        db_key = (str(DB_PATH), st.st_ino if st.st_size > 0 else 0)
+    except OSError:
+        db_key = (str(DB_PATH), 0)
+    if db_key[1] == 0 or db_key not in _ENSURED_DBS:
+        try:
+            ensure_tables(conn)
+            if db_key[1] != 0:
+                _ENSURED_DBS.add(db_key)
+        except Exception:
+            conn.close()
+            raise
     return conn
 
 
@@ -264,6 +282,91 @@ def send_message(token: str, chat_id: str, text: str, *, silent: bool = False) -
         "chat_id": chat_id, "text": truncate(text), "parse_mode": "HTML",
         "disable_web_page_preview": "true", "disable_notification": "true" if silent else "false",
     })
+
+
+def send_video(
+    token: str,
+    chat_id: str,
+    video_path: Path | str,
+    *,
+    caption: str = "",
+    width: int = 0,
+    height: int = 0,
+    duration: int = 0,
+    timeout: float = 600,
+) -> Dict[str, Any]:
+    """Gửi file MP4 lên Telegram (sendVideo) bằng streaming multipart — không nạp cả file vào RAM."""
+    import http.client
+    import uuid
+
+    p = Path(video_path)
+    if not p.is_file():
+        raise TelegramError("Không tìm thấy file video để gửi", permanent=True)
+    boundary = f"----TokMatrix{uuid.uuid4().hex}"
+    fields: List[tuple[str, str]] = [
+        ("chat_id", str(chat_id)),
+        ("supports_streaming", "true"),
+        ("parse_mode", "HTML"),
+    ]
+    if caption:
+        fields.append(("caption", truncate(caption, 1024)))
+    if width > 0:
+        fields.append(("width", str(int(width))))
+    if height > 0:
+        fields.append(("height", str(int(height))))
+    if duration > 0:
+        fields.append(("duration", str(int(duration))))
+
+    safe_name = re.sub(r'["\\\r\n]', "_", p.name) or "video.mp4"
+    head_parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        for k, v in fields
+    ]
+    head_parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"{safe_name}\"\r\n"
+        f"Content-Type: video/mp4\r\n\r\n".encode("utf-8")
+    )
+    head_bytes = b"".join(head_parts)
+    tail_bytes = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    total_len = len(head_bytes) + p.stat().st_size + len(tail_bytes)
+
+    parsed = urllib.parse.urlparse(API_BASE.rstrip("/"))
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    req_path = f"{parsed.path.rstrip('/')}/bot{token}/sendVideo"
+    conn = conn_cls(parsed.hostname or "127.0.0.1", port, timeout=timeout)
+    try:
+        conn.putrequest("POST", req_path)
+        conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+        conn.putheader("Content-Length", str(total_len))
+        conn.endheaders()
+        conn.send(head_bytes)
+        with open(p, "rb") as f:
+            while True:
+                chunk = f.read(256 * 1024)
+                if not chunk:
+                    break
+                conn.send(chunk)
+        conn.send(tail_bytes)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw or "{}")
+        except ValueError:
+            body = {}
+        if resp.status >= 400:
+            desc = sanitize(str(body.get("description") or resp.reason))
+            if resp.status == 429:
+                retry = int((body.get("parameters") or {}).get("retry_after") or 5)
+                raise TelegramError(f"429 {desc}", retry_after=retry)
+            raise TelegramError(f"{resp.status} {desc}", permanent=400 <= resp.status < 500)
+        if not body.get("ok"):
+            raise TelegramError(sanitize(str(body.get("description") or "sendVideo lỗi")), permanent=True)
+        return body
+    except (OSError, http.client.HTTPException) as exc:
+        raise TelegramError(sanitize(f"mạng sendVideo: {exc}")) from exc
+    finally:
+        conn.close()
 
 
 def config(conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
@@ -587,9 +690,10 @@ def _service_active(name: str) -> Optional[bool]:
 
 def _render_procs() -> int:
     try:
-        res = subprocess.run(["pgrep", "-fc", "hyperframes|chrome-headless-shell|ffmpeg"],
+        res = subprocess.run(["pgrep", "-f", "hyperframes|chrome-headless-shell|ffmpeg"],
                              capture_output=True, text=True, timeout=5)
-        return int(res.stdout.strip() or 0)
+        me = str(os.getpid())
+        return sum(1 for ln in res.stdout.splitlines() if ln.strip().isdigit() and ln.strip() != me)
     except (OSError, subprocess.SubprocessError, ValueError):
         return 0
 
@@ -729,11 +833,96 @@ def _loop(name: str, interval: float, fn) -> None:
         STOP.wait(interval)
 
 
+def check_channels(conn) -> int:
+    """Theo dõi mốc trạng thái kênh: đạt BKT, bị DIE, hoặc sắp đạt BKT (≥8.000 follower / ≥80.000 view)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(channels)").fetchall()}
+    if not {"status", "follower_count", "view_count"}.issubset(cols):
+        return 0
+    first = _state_get(conn, "init:channels") == ""
+    country_col = "COALESCE(country, '')" if "country" in cols else "''"
+    rows = conn.execute(
+        f"SELECT id, COALESCE(username, ''), COALESCE(status, ''), COALESCE(follower_count, 0), "
+        f"COALESCE(view_count, 0), {country_col} FROM channels ORDER BY id"
+    ).fetchall()
+    emitted = 0
+    for ch_id, username, status, followers, views, country in rows:
+        st_upper = (status or "").upper()
+        flag = LANG_FLAGS.get((country or "").upper(), "🌐")
+        who = f"👤 @{esc(username or f'ch_{ch_id}')}" + (f" · {flag} {esc(country)}" if country else "")
+        is_bkt = "BKT" in st_upper and "CHƯA" not in st_upper
+        is_die = "DIE" in st_upper
+        is_near_bkt = not is_bkt and not is_die and (int(followers or 0) >= 8000 or int(views or 0) >= 80000)
+
+        if is_bkt:
+            key = f"channel:{ch_id}:bkt"
+            if first:
+                mark_seen(conn, key, "warn")
+            else:
+                text = "\n".join([
+                    "🎉 <b>Kênh đạt Bật Kiếm Tiền (BKT)!</b>",
+                    who,
+                    f"👥 <b>{int(followers or 0):,}</b> follower · 👁 <b>{int(views or 0):,}</b> view",
+                ])
+                emitted += emit("channel_bkt", text, "warn", key, cooldown=None, conn=conn)
+        elif is_die:
+            key = f"channel:{ch_id}:die"
+            if first:
+                mark_seen(conn, key, "warn")
+            else:
+                text = "\n".join([
+                    "💀 <b>Kênh bị DIE / mất phiên</b>",
+                    who,
+                    f"💬 Trạng thái: <code>{esc(status)}</code>",
+                ])
+                emitted += emit("channel_die", text, "warn", key, cooldown=24 * 3600, conn=conn)
+        elif is_near_bkt:
+            key = f"channel:{ch_id}:near_bkt"
+            if first:
+                mark_seen(conn, key, "info")
+            else:
+                text = "\n".join([
+                    "🚀 <b>Kênh sắp đạt mốc BKT (≥80%)</b>",
+                    who,
+                    f"👥 <b>{int(followers or 0):,}</b>/10,000 follower · 👁 <b>{int(views or 0):,}</b>/100,000 view",
+                ])
+                emitted += emit("channel_near_bkt", text, "info", key, cooldown=None, conn=conn)
+
+    try:
+        from bkt_web import account_pacing
+        quarantined = account_pacing.auto_quarantine_shadowbanned(days=1.0, min_consecutive=2, conn=conn)
+        if quarantined and not first:
+            sample = ", ".join(
+                f"@{esc(q.get('username') or ('ch_' + str(q['channel_id'])))}" for q in quarantined[:8]
+            )
+            if len(quarantined) > 8:
+                sample += f" (+{len(quarantined) - 8} kênh)"
+            text = "\n".join([
+                f"🛡️ <b>Tự động ngâm VPN 24h cho {len(quarantined)} kênh bị Shadowban liên tiếp</b>",
+                f"📺 {sample}",
+                "♨️ <i>Ngâm acc đúng VPN đó 24h & dời các lịch chờ để thoát shadowban</i>",
+            ])
+            emitted += emit(
+                "channel_quarantine",
+                text,
+                "warn",
+                f"quarantine:{int(time.time()) // 3600}",
+                cooldown=3600,
+                conn=conn,
+            )
+    except Exception:
+        logger.debug("notify: auto_quarantine_shadowbanned bỏ qua", exc_info=True)
+
+    if first:
+        _state_set(conn, "init:channels", str(int(time.time())))
+    conn.commit()
+    return emitted
+
+
 def watch_once() -> int:
     conn = _conn()
     try:
         total = 0
-        for fn in (check_jobs, check_uploads, check_hold, check_metrics):
+        for fn in (check_jobs, check_uploads, check_hold, check_channels, check_metrics):
             try:
                 total += fn(conn)
             except sqlite3.Error:
@@ -752,7 +941,10 @@ def start() -> None:
     if any(t.is_alive() for t in _threads):
         return
     STOP.clear()
+    from bkt_web import tele_commands  # lệnh /gay, /gayvideo, /checkid từ chat đã cấu hình
     _threads[:] = [
+        threading.Thread(target=_loop, args=("commands", 3, tele_commands.poll_once), name="notify-commands", daemon=True),
+        threading.Thread(target=_loop, args=("follow-bot", 3, tele_commands.poll_follow_bot_once), name="notify-follow-bot", daemon=True),
         threading.Thread(target=_loop, args=("sender", 2, flush_once), name="notify-sender", daemon=True),
         threading.Thread(target=_loop, args=("watcher", 60, watch_once), name="notify-watcher", daemon=True),
     ]

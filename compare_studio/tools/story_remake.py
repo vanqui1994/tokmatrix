@@ -194,16 +194,7 @@ Lines:
 
 
 def _account_voice(lang):
-    acc = os.environ.get("STORY_REMAKE_ACCOUNT")
-    try:
-        sys.path.insert(0, str(REPO))
-        from bkt_web import muse_remake
-        v = muse_remake.account_voice(int(acc)) if acc else None
-        if v and v["language"] == lang:
-            return v["voice"], v["speed"]
-        return muse_remake.DEFAULT_VOICE[lang], 1.0
-    except Exception:
-        return {"ja": "ja-JP-NanamiNeural", "ko": "ko-KR-SunHiNeural", "de": "de-DE-KatjaNeural", "en": "en-US-AriaNeural"}[lang], 1.0
+    return {"ja": "ja-JP-NanamiNeural", "ko": "ko-KR-SunHiNeural", "de": "de-DE-KatjaNeural", "en": "en-US-AriaNeural"}[lang], 1.0
 
 
 def _tts_line(text, voice, speed, out, lang):

@@ -32,6 +32,14 @@ def insert(conn, channel_id: int, video_path: str, caption: str, hashtags: str, 
 def enqueue_auto(conn, channel_id: int, video_path: str, caption: str, *, niche: str, language: str, run_id: str,
                  ai_generated: bool = False, slot: Optional[int] = None) -> int:
     """Task đăng tự động: khung giờ kế tiếp của tài khoản (Autopilot scheduler) và hashtag theo niche + ngôn ngữ."""
+    from bkt_web import account_pacing
+
+    if run_id:
+        row = conn.execute("SELECT id FROM upload_tasks WHERE run_id=? AND channel_id=?", (run_id, int(channel_id))).fetchone()
+        if row:
+            return int(row[0])
+    if account_pacing.is_channel_inactive(channel_id, conn):
+        raise ValueError(f"Kênh #{channel_id} đã ở THÙNG RÁC/DIE — ngừng xếp lịch")
     try:
         from bkt_web.autopilot import captions, scheduler
     except ImportError:

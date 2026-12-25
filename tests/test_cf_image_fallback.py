@@ -233,6 +233,50 @@ class FallbackQueueTest(unittest.TestCase):
         image_routes._bridge_auto_import()
         self.assertEqual(self._task("task_1_manual")["model"], "cf-worker")
 
+    def test_auto_import_archives_orphan_inbox_and_outbox_files(self):
+        dirs = image_routes._bridge_dirs()
+        inbox, outbox, archive = dirs["inbox"], dirs["outbox"], dirs["archive"]
+        (inbox / "task_deleted_1.md").write_text("# orphan", encoding="utf-8")
+        (inbox / "task_deleted_1.json").write_text("{}", encoding="utf-8")
+        (outbox / "task_deleted_1.png").write_bytes(_png())
+
+        self._insert("task_alive_1", age_minutes=2, status="processing")
+        (inbox / "task_alive_1.md").write_text("# alive", encoding="utf-8")
+
+        image_routes._bridge_auto_import()
+
+        self.assertFalse((inbox / "task_deleted_1.md").exists())
+        self.assertFalse((inbox / "task_deleted_1.json").exists())
+        self.assertFalse((outbox / "task_deleted_1.png").exists())
+        self.assertTrue((archive / "task_deleted_1.md").is_file())
+        self.assertTrue((archive / "task_deleted_1.json").is_file())
+        self.assertEqual(len(list(archive.glob("task_deleted_1-orphan-*.png"))), 1)
+        self.assertTrue((inbox / "task_alive_1.md").is_file())
+
+    def test_delete_queue_item_archives_inbox_files(self):
+        dirs = image_routes._bridge_dirs()
+        inbox, archive = dirs["inbox"], dirs["archive"]
+        self._insert("task_to_del", age_minutes=1, status="processing")
+        (inbox / "task_to_del.md").write_text("# del", encoding="utf-8")
+        (inbox / "task_to_del.json").write_text("{}", encoding="utf-8")
+
+        image_routes.delete_queue_item("task_to_del")
+
+        self.assertFalse((inbox / "task_to_del.md").exists())
+        self.assertFalse((inbox / "task_to_del.json").exists())
+        self.assertTrue((archive / "task_to_del.md").is_file())
+        self.assertTrue((archive / "task_to_del.json").is_file())
+
+    def test_run_once_proceeds_with_gemini_web_when_cf_and_imagerouter_are_disabled(self):
+        self._insert("task_gemini_only", age_minutes=5)
+        with patch.object(cf, "_token", lambda: ""), \
+             patch.object(cf, "_gemini_web_ready", lambda: True), \
+             patch.object(cf, "antigravity_blocked_until", lambda now=None: time.time() + 1800), \
+             patch.object(cf, "process_task", return_value=True) as proc:
+            self.assertEqual(cf.run_once(limit=1), 1)
+            proc.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
+

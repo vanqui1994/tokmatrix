@@ -24,10 +24,11 @@
           <div class="col-lg-3 col-6">${infoBox({ label: 'Chưa quét lần nào', value: fmt.num(t.never_checked), icon: 'question-circle', tone: 'warning' })}</div>
           <div class="col-lg-3 col-6">${infoBox({ label: 'Follower', value: fmt.num(a.followers), icon: 'person-heart', tone: 'info' })}</div>
           <div class="col-lg-3 col-6">${infoBox({ label: `Follower tăng (${days} ngày)`, value: fmt.num(g.followers), icon: 'graph-up-arrow', tone: 'success' })}</div>
-          <div class="col-lg-3 col-6">${infoBox({ label: 'Tổng view', value: fmt.num(a.views), icon: 'eye', tone: 'secondary' })}</div>
+          <div class="col-lg-3 col-6">${infoBox({ label: 'View 30 ngày', value: fmt.num(a.views_30d ?? a.views), sub: `Tổng tích luỹ: ${fmt.num(a.views)}`, icon: 'eye', tone: 'secondary' })}</div>
           <div class="col-lg-3 col-6">${infoBox({ label: `View tăng (${days} ngày)`, value: fmt.num(g.views), icon: 'graph-up', tone: 'success' })}</div>
         </div>
         <div class="row"><div class="col-lg-8" data-a></div><div class="col-lg-4" data-b></div></div>
+        <div class="row"><div class="col-lg-6" data-h></div><div class="col-lg-6" data-i></div></div>
         <div class="row"><div class="col-lg-4" data-c></div><div class="col-lg-4" data-d></div><div class="col-lg-4" data-e></div></div>
         <div class="row"><div class="col-lg-6" data-f></div><div class="col-lg-6" data-g></div></div>`;
       const q = (s) => ctx.el.querySelector(s);
@@ -44,6 +45,13 @@
       }
       q('[data-b]').append(card({ title: 'Doanh thu theo tiền tệ', icon: 'cash-coin', bodyCls: 'p-0', body: d.money.length ? `<table class="table table-sm mb-0"><thead><tr><th>Tiền tệ</th><th class="text-end">Kiếm được</th><th class="text-end">Số dư</th><th class="text-end">RPM</th></tr></thead>
         <tbody>${d.money.map((m) => `<tr><td>${esc(m.currency)} <span class="cell-sub">${m.channels} kênh</span></td><td class="text-end">${fmt.money(m.earned)}</td><td class="text-end">${fmt.money(m.balance)}</td><td class="text-end">${m.avg_rpm}</td></tr>`).join('')}</tbody></table>` : empty() }));
+      const radar = d.radar || {};
+      const bktCands = radar.bkt_candidates || [];
+      q('[data-h]').append(card({ title: 'Radar tiến độ BKT (10K Fl / 100K View 30d)', icon: 'bullseye', bodyCls: 'p-0', body: bktCands.length ? `<table class="table table-sm table-hover mb-0"><thead><tr><th>Kênh</th><th>Tiến độ</th><th class="text-end">Follower / View 30d</th></tr></thead><tbody>${bktCands.map((c) =>
+        `<tr><td>@${esc(c.username)}<span class="cell-sub">${esc(c.country)} · ${esc(c.note || c.status)}</span></td><td style="min-width:120px"><div class="d-flex justify-content-between small"><span>${c.bkt_progress}%</span><span class="text-muted">${c.follower_pct}% fl · ${c.view_pct}% view</span></div><div class="progress" style="height:6px"><div class="progress-bar bg-success" style="width:${c.bkt_progress}%"></div></div></td><td class="text-end">${fmt.num(c.followers)}<span class="cell-sub">${fmt.num(c.views_30d ?? c.views)} view 30d</span></td></tr>`).join('')}</tbody></table>` : empty('Chưa có kênh ứng viên BKT') }));
+      const fast24 = radar.fastest_growing_24h || [];
+      q('[data-i]').append(card({ title: 'Radar tăng trưởng nóng (24h–48h)', icon: 'lightning-charge', bodyCls: 'p-0', body: fast24.length ? `<table class="table table-sm table-hover mb-0"><thead><tr><th>Kênh</th><th class="text-end">Δ Follower</th><th class="text-end">Δ View</th></tr></thead><tbody>${fast24.map((c) =>
+        `<tr><td>@${esc(c.username)}<span class="cell-sub">${esc(c.country)} · ${fmt.num(c.followers)} fl</span></td><td class="text-end text-success fw-semibold">+${fmt.num(c.delta_followers)}</td><td class="text-end text-info fw-semibold">+${fmt.num(c.delta_views)}<span class="cell-sub">tổng ${fmt.num(c.views)}</span></td></tr>`).join('')}</tbody></table>` : empty('Chưa có biến động trong 48h gần nhất') }));
       q('[data-c]').append(card({ title: 'Theo trạng thái', icon: 'pie-chart', body: bars(d.by_status) }));
       q('[data-d]').append(card({ title: 'Theo nước', icon: 'globe2', body: bars(d.by_country.map((x) => ({ label: `${x.country} · ${x.monetized} BKT`, count: x.count }))) }));
       q('[data-e]').append(card({ title: 'Theo nguồn', icon: 'tags', body: bars(d.by_publisher) }));

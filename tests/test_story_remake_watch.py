@@ -123,11 +123,18 @@ class StoryEnqueueTest(unittest.TestCase):
         self.assertTrue(self.state("a1")["upload_task_id"])
         self.assertNotIn("upload_task_id", self.state("a2"))
 
-    def test_narration_in_another_language_is_not_posted(self):
+    def test_narration_in_another_language_is_still_posted(self):
         self.video("b1", "de", account_id=8)
-        self.assertEqual(srr.enqueue_done(), 0)
-        self.assertEqual(self.tasks(), [])
-        self.assertIn("không đăng", self.state("b1")["upload_error"])
+        self.assertEqual(srr.enqueue_done(), 1)
+        self.assertEqual(self.tasks()[0][0], 8)
+        self.assertTrue(self.state("b1")["upload_task_id"])
+
+    def test_old_language_block_is_cleared_and_queued(self):
+        self.video("b2", "ja", account_id=7,
+                   upload_error="Lời kể tiếng ja, tài khoản đăng tiếng en — không đăng")
+        self.assertEqual(srr.enqueue_done(), 1)
+        self.assertNotIn("upload_error", self.state("b2"))
+        self.assertTrue(self.state("b2")["upload_task_id"])
 
 
 class SourcesByAccountTest(unittest.TestCase):

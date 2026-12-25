@@ -61,7 +61,7 @@ def has_credentials() -> bool:
 
 def get_username() -> str:
     data = _read_credentials()
-    return str(data.get("username", "")) if data else ""
+    return str(data.get("username", "admin")) if data else "admin"
 
 
 def set_credentials(username: str, password: str) -> None:

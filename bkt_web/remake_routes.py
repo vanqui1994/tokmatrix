@@ -232,6 +232,11 @@ def start_remake_queue_worker() -> None:
         REMAKE_QUEUE_THREAD = threading.Thread(target=_remake_queue_loop, name="remake-queue-worker", daemon=True)
         REMAKE_QUEUE_THREAD.start()
     REMAKE_QUEUE_WAKE.set()
+    try:
+        from bkt_web import vector_learner
+        vector_learner.start()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[vector-learner] startup warning: {exc}")
 
 
 def stop_remake_queue_worker() -> None:
@@ -991,3 +996,578 @@ def publish_remake_project(
         "video": video_path.name,
         "message": f"Đã đưa vào hàng đợi đăng TikTok cho kênh #{req.channel_id}",
     }
+
+
+# ===========================================================================
+# Dây chuyền Vector Remake (kuaishou_vector + source_remake) & Tự học Vector
+# ===========================================================================
+from fastapi.responses import FileResponse  # noqa: E402
+
+
+class VectorRetryRequest(BaseModel):
+    rerender_only: bool = False
+
+
+class VectorJobCreateRequest(BaseModel):
+    video_path: str
+    matrix_channel_id: str
+    title: str = ""
+
+
+class VectorLearnReportRequest(BaseModel):
+    names: List[str]
+    niche: str = ""
+
+
+class VectorLearnStatusRequest(BaseModel):
+    name: str
+    status: str
+
+
+class VectorLearnRunRequest(BaseModel):
+    name: str = ""
+
+
+@remake_router.get("/vector-pipeline")
+def get_vector_pipeline():
+    try:
+        from bkt_web import kuaishou_vector, source_remake, vector_learner
+    except ImportError:
+        import kuaishou_vector, source_remake, vector_learner
+
+    kuaishou_vector.start()
+    vector_learner.start()
+    names = kuaishou_vector._account_names()
+    srcs = kuaishou_vector.sources()
+    for s in srcs:
+        s["account_name"] = names.get(s.get("channel_id"), f"#{s.get('channel_id')}")
+
+    kv_vids = kuaishou_vector.videos(limit=120)
+    known_job_ids = {v.get("job_id") for v in kv_vids if v.get("job_id")}
+
+    jobs = []
+    for j in source_remake.list_jobs()[:1000]:
+        out = Path(j.get("output") or "") if j.get("output") else None
+        jobs.append({
+            "id": j.get("id"),
+            "channel": j.get("channel"),
+            "niche": j.get("niche"),
+            "language": j.get("language"),
+            "title": j.get("title") or j.get("source_title") or "",
+            "source_title": j.get("source_title") or "",
+            "source": j.get("source") or "",
+            "source_url": j.get("source_url") or "",
+            "status": j.get("status") or "",
+            "step": j.get("step") or "",
+            "error": j.get("error") or "",
+            "gaps": j.get("gaps") or [],
+            "lines_count": len(j.get("lines") or []),
+            "lines": (j.get("lines") or [])[:16],
+            "created": j.get("created") or 0,
+            "finished": j.get("finished") or 0,
+            "updated": j.get("updated") or j.get("finished") or j.get("created") or 0,
+            "has_output": bool(out and out.is_file()),
+        })
+
+    rank_map = {"done": 0, "rendering": 1, "writing": 2, "transcribing": 3, "error": 4, "queued": 5}
+    standalone = [j for j in jobs if j["id"] not in known_job_ids]
+    standalone.sort(key=lambda j: (rank_map.get(j["status"], 9), -(j.get("created") or 0)))
+
+    standalone_rows = []
+    for idx, j in enumerate(standalone, 1):
+        st = j["status"]
+        mapped_st = "done" if st == "done" else "error" if st == "error" else "making" if st in ("rendering", "writing", "transcribing") else "available"
+        m_prof = re.search(r"tiktok\.com/@([A-Za-z0-9._-]+)", j.get("source_url") or "")
+        acc = m_prof.group(1) if m_prof else "tiktok"
+        standalone_rows.append({
+            "id": j["id"],
+            "ks_id": j["id"],
+            "job_id": j["id"],
+            "url": j.get("source_url") or "",
+            "title": j.get("title") or j.get("source_title") or j["id"],
+            "duration": 0,
+            "status": mapped_st,
+            "account_name": acc,
+            "channel_id": "TikTok",
+            "matrix_channel_id": j.get("channel") or "folklore_legends_01",
+            "profile_url": f"https://www.tiktok.com/@{acc}" if m_prof else "",
+            "updated": j.get("updated") or j.get("finished") or j.get("created") or int(time.time()),
+            "error": j.get("error") or "",
+            "has_final": j["has_output"],
+            "job": j,
+        })
+
+    by_acc: Dict[str, List[Dict[str, Any]]] = {}
+    for r in standalone_rows:
+        acc_key = str(r.get("account_name") or "").strip()
+        if acc_key and acc_key != "TikTok URL":
+            by_acc.setdefault(acc_key, []).append(r)
+    sorted_accs = sorted(
+        by_acc.items(),
+        key=lambda kv: max((r.get("job") or {}).get("created") or 0 for r in kv[1]),
+    )
+    for idx_acc, (acc_name, acc_rows) in enumerate(sorted_accs):
+        lang_badge = str((acc_rows[0].get("job") or {}).get("language") or "en").upper()
+        srcs.insert(0, {
+            "id": -(idx_acc + 1),
+            "channel_id": "TikTok",
+            "account_name": f"{acc_name} ({lang_badge})",
+            "matrix_channel_id": acc_rows[0]["matrix_channel_id"],
+            "profile_url": f"https://www.tiktok.com/@{acc_name}",
+            "per_day": len(acc_rows),
+            "counts": {
+                "done": sum(1 for r in acc_rows if r["status"] == "done"),
+                "making": sum(1 for r in acc_rows if r["status"] == "making"),
+                "available": sum(1 for r in acc_rows if r["status"] == "available"),
+                "error": sum(1 for r in acc_rows if r["status"] == "error"),
+            },
+            "last_scan": int(time.time()),
+            "scan_error": "",
+        })
+
+    kv_st = kuaishou_vector.status()
+    vc = dict(kv_st.get("videos") or {})
+    vc["done"] = (vc.get("done") or 0) + sum(1 for r in standalone_rows if r["status"] == "done")
+    vc["making"] = (vc.get("making") or 0) + sum(1 for r in standalone_rows if r["status"] == "making")
+    vc["available"] = (vc.get("available") or 0) + sum(1 for r in standalone_rows if r["status"] == "available")
+    vc["error"] = (vc.get("error") or 0) + sum(1 for r in standalone_rows if r["status"] == "error")
+    kv_st["videos"] = vc
+    kv_st["sources"] = len(srcs)
+
+    return {
+        "kv_status": kv_st,
+        "source_remake_running": bool(source_remake._thread and source_remake._thread.is_alive()),
+        "sources": srcs,
+        "videos": standalone_rows + kv_vids,
+        "jobs": jobs,
+        "channels": source_remake.vector_channels(),
+    }
+
+
+@remake_router.post("/vector-pipeline/tick")
+def trigger_vector_pipeline_tick():
+    try:
+        from bkt_web import kuaishou_vector, source_remake
+    except ImportError:
+        import kuaishou_vector, source_remake
+
+    kuaishou_vector.start()
+    source_remake._wake.set()
+    threading.Thread(target=kuaishou_vector.tick, daemon=True).start()
+    return {"ok": True, "message": "Đã kích hoạt quét nguồn và dựng video vector ngay"}
+
+
+@remake_router.post("/vector-pipeline/retry-video/{vid}")
+def retry_kv_video(vid: str, req: Optional[VectorRetryRequest] = None):
+    if not str(vid).isdigit():
+        return retry_source_remake_job(str(vid), req)
+    try:
+        from bkt_web import kuaishou_vector
+    except ImportError:
+        import kuaishou_vector
+    try:
+        res = kuaishou_vector.retry_video(int(vid), rerender_only=bool(req and req.rerender_only))
+        threading.Thread(target=kuaishou_vector.tick, daemon=True).start()
+        return {"ok": True, **res}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@remake_router.post("/vector-pipeline/retry-job/{job_id}")
+def retry_source_remake_job(job_id: str, req: Optional[VectorRetryRequest] = None):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", job_id):
+        raise HTTPException(status_code=400, detail="Mã job không hợp lệ")
+    try:
+        from bkt_web import kuaishou_vector, source_remake
+    except ImportError:
+        import kuaishou_vector, source_remake
+    try:
+        job = source_remake.retry(job_id, rerender_only=bool(req and req.rerender_only))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with kuaishou_vector._conn() as c:
+        c.execute("UPDATE videos SET status='making', error='', updated=? WHERE job_id=?", (int(time.time()), job_id))
+    return {"ok": True, "job_id": job["id"], "status": job["status"]}
+
+
+@remake_router.post("/vector-pipeline/retry-all-errors")
+def retry_all_vector_errors():
+    try:
+        from bkt_web import kuaishou_vector, source_remake
+    except ImportError:
+        import kuaishou_vector, source_remake
+    retried_videos = 0
+    retried_jobs = 0
+    with kuaishou_vector._conn() as c:
+        err_vids = [r["id"] for r in c.execute("SELECT id FROM videos WHERE status='error'").fetchall()]
+    for vid in err_vids:
+        try:
+            kuaishou_vector.retry_video(vid, rerender_only=False)
+            retried_videos += 1
+        except Exception:  # noqa: BLE001
+            pass
+    for j in source_remake.list_jobs():
+        if j.get("status") == "error":
+            try:
+                source_remake.retry(j["id"], rerender_only=False)
+                retried_jobs += 1
+            except Exception:  # noqa: BLE001
+                pass
+    threading.Thread(target=kuaishou_vector.tick, daemon=True).start()
+    return {"ok": True, "retried_videos": retried_videos, "retried_jobs": retried_jobs}
+
+
+class VectorFromUrlRequest(BaseModel):
+    url: str
+    matrix_channel_id: str
+    limit: int = 3
+    title: str = ""
+
+
+def _download_tiktok_mp4(video_url: str) -> tuple[Path, str]:
+    import urllib.parse
+    import urllib.request
+
+    api = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": video_url, "hd": "1"})
+    req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
+    payload = json.loads(urllib.request.urlopen(req, timeout=25).read().decode("utf-8", errors="ignore"))
+    if payload.get("code") != 0 or not payload.get("data"):
+        raise ValueError(f"TikWM không lấy được video: {payload.get('msg') or video_url}")
+    data = payload["data"]
+    vid_id = re.sub(r"[^0-9A-Za-z_-]", "", str(data.get("id") or ""))[:40] or uuid.uuid4().hex[:10]
+    title = str(data.get("title") or "").strip()
+    play_url = data.get("play") or data.get("hdplay") or data.get("wmplay")
+    images = data.get("images") or []
+    dest = UPLOAD_DIR / f"tt_{vid_id}.mp4"
+
+    if isinstance(images, list) and images:
+        slides_dir = UPLOAD_DIR / f"tt_{vid_id}_slides"
+        slides_dir.mkdir(parents=True, exist_ok=True)
+        existing_slides = sorted(slides_dir.glob("slide_*.jpg"))
+        if len(existing_slides) < len(images):
+            for idx, img_url in enumerate(images, start=1):
+                sp = slides_dir / f"slide_{idx:02d}.jpg"
+                if not sp.is_file() or sp.stat().st_size < 1000:
+                    req_im = urllib.request.Request(str(img_url), headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.tiktok.com/"})
+                    sp.write_bytes(urllib.request.urlopen(req_im, timeout=45).read())
+        if play_url:
+            bgm = slides_dir / "bgm.mp3"
+            if not bgm.is_file() or bgm.stat().st_size < 1000:
+                try:
+                    req_bgm = urllib.request.Request(str(play_url), headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.tiktok.com/"})
+                    bgm.write_bytes(urllib.request.urlopen(req_bgm, timeout=45).read())
+                except Exception:
+                    pass
+        first_slide = slides_dir / "slide_01.jpg"
+        if first_slide.is_file() and (not dest.is_file() or dest.stat().st_size < 5000):
+            import subprocess
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", "3", "-i", str(first_slide),
+                    "-vf", "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(dest),
+                ],
+                check=False,
+            )
+        return dest, title
+
+    if not play_url:
+        raise ValueError("TikWM không trả về link MP4")
+    if not dest.is_file() or dest.stat().st_size < 10_000:
+        req_mp4 = urllib.request.Request(play_url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.tiktok.com/"})
+        raw = urllib.request.urlopen(req_mp4, timeout=90).read()
+        if len(raw) < 10_000:
+            raise ValueError("File MP4 tải về quá nhỏ hoặc lỗi")
+        dest.write_bytes(raw)
+    return dest, title
+
+
+@remake_router.post("/vector-pipeline/from-url")
+def create_vector_jobs_from_url(req: VectorFromUrlRequest):
+    try:
+        from bkt_web import source_remake, tiktok_guest
+    except ImportError:
+        import source_remake, tiktok_guest
+
+    url = (req.url or "").strip()
+    if not url.startswith("http"):
+        raise HTTPException(status_code=400, detail="Cần nhập link hợp lệ (https://...)")
+    try:
+        source_remake._channel(req.matrix_channel_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    m_prof = re.match(r"^https?://(?:www\.|m\.)?tiktok\.com/@([A-Za-z0-9._-]+)(?:[/?#].*)?$", url)
+    is_single_video = "/video/" in url or "/photo/" in url
+    targets: List[tuple[str, str]] = []
+    if m_prof and not is_single_video:
+        username = m_prof.group(1)
+        limit = max(1, min(50, int(req.limit or 3)))
+        try:
+            items = tiktok_guest.fetch_guest_items(username, max_items=max(limit * 2, 12))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Không quét được kênh @{username}: {exc}") from exc
+        existing_urls = {j.get("source_url") for j in source_remake.list_jobs() if j.get("channel") == req.matrix_channel_id}
+        for it in items:
+            vid = str(it.get("id") or "")
+            if not vid:
+                continue
+            vurl = f"https://www.tiktok.com/@{username}/video/{vid}"
+            if vurl in existing_urls:
+                continue
+            targets.append((vurl, str(it.get("desc") or "").strip()))
+            if len(targets) >= limit:
+                break
+        if not targets:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy video mới nào từ @{username}")
+    else:
+        targets.append((url, req.title.strip()))
+
+    created_jobs = []
+    errors = []
+    for vurl, hint_title in targets:
+        try:
+            dest, dl_title = _download_tiktok_mp4(vurl)
+            job = source_remake.create(
+                str(dest),
+                req.matrix_channel_id,
+                title=req.title.strip() or "",
+                source_url=vurl,
+            )
+            if not job.get("source_title") and (hint_title or dl_title):
+                job["source_title"] = (hint_title or dl_title)[:160]
+                source_remake.save(job)
+            created_jobs.append(job)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{vurl}: {exc}")
+
+    if not created_jobs:
+        raise HTTPException(status_code=502, detail="; ".join(errors) or "Không tải được video")
+    source_remake.start()
+    source_remake._wake.set()
+    return {
+        "ok": True,
+        "jobs": created_jobs,
+        "errors": errors,
+        "message": f"Đã tải và tạo {len(created_jobs)} job Vector Remake ({req.matrix_channel_id})",
+    }
+
+
+@remake_router.post("/vector-pipeline/upload")
+async def upload_and_create_vector_job(
+    matrix_channel_id: str,
+    title: str = "",
+    file: UploadFile = File(...),
+):
+    try:
+        from bkt_web import source_remake
+    except ImportError:
+        import source_remake
+    suffix = Path(file.filename or "video.mp4").suffix.lower()
+    if suffix not in ALLOWED_VIDEO_SUFFIXES:
+        raise HTTPException(status_code=400, detail="Định dạng video không hỗ trợ")
+    dest = UPLOAD_DIR / f"vec_{int(time.time())}_{uuid.uuid4().hex[:6]}{suffix}"
+    size = 0
+    with dest.open("wb") as out:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                dest.unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail="File vượt quá 500 MB")
+            out.write(chunk)
+    try:
+        job = source_remake.create(str(dest), matrix_channel_id, title=title)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "job": job, "message": f"Đã tạo job Vector Remake #{job['id']}"}
+
+
+@remake_router.get("/vector-pipeline/job-video/{job_id}")
+def stream_source_remake_video(job_id: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", job_id):
+        raise HTTPException(status_code=400, detail="Mã job không hợp lệ")
+    try:
+        from bkt_web import source_remake
+        job = source_remake.load(job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Không tìm thấy job") from exc
+    out = Path(job.get("output") or "")
+    if not out.is_file():
+        raise HTTPException(status_code=404, detail="Video chưa dựng xong")
+    return FileResponse(str(out), media_type="video/mp4")
+
+
+@remake_router.get("/vector-pipeline/ks-video/{vid}")
+def stream_kv_video(vid: str):
+    if not str(vid).isdigit():
+        return stream_source_remake_video(str(vid))
+    try:
+        from bkt_web import kuaishou_vector
+    except ImportError:
+        import kuaishou_vector
+    with kuaishou_vector._conn() as c:
+        row = c.execute("SELECT output, job_id FROM videos WHERE id=?", (int(vid),)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Không tìm thấy video")
+    if row["output"] and Path(row["output"]).is_file():
+        return FileResponse(str(row["output"]), media_type="video/mp4")
+    if row["job_id"]:
+        return stream_source_remake_video(row["job_id"])
+    raise HTTPException(status_code=404, detail="Video chưa dựng xong")
+
+
+@remake_router.get("/vector-learn")
+def get_vector_learn(status: Optional[str] = None):
+    try:
+        from bkt_web import vector_learned, vector_learner, vector_learning
+        from bkt_web.vector_video import niches as vn
+    except ImportError:
+        import vector_learned, vector_learner, vector_learning
+        from vector_video import niches as vn
+
+    vector_learner.start()
+    all_items = vector_learning.items()
+    counts: Dict[str, int] = {"pending": 0, "generating": 0, "learned": 0, "failed": 0, "skipped": 0}
+    for it in all_items:
+        st = it.get("status") or "pending"
+        counts[st] = counts.get(st, 0) + 1
+    filtered = [it for it in all_items if not status or it.get("status") == status]
+
+    rigs_map = vector_learned.rigs()
+    rigs_list = []
+    for rid, spec in sorted(rigs_map.items(), key=lambda kv: -(kv[1].get("created") or 0)):
+        sheet_path = Path(spec.get("sheet") or "") if spec.get("sheet") else (vector_learner.SHEETS / f"{rid}.png")
+        rigs_list.append({
+            "rig_id": rid,
+            "name": spec.get("name") or spec.get("label") or rid,
+            "label": spec.get("label") or rid,
+            "group": spec.get("group") or ("alias" if spec.get("alias_of") else "prop"),
+            "alias_of": spec.get("alias_of") or "",
+            "niches": spec.get("niches") or [],
+            "score": spec.get("score"),
+            "rounds": spec.get("rounds"),
+            "face": bool(spec.get("face")),
+            "created": spec.get("created") or 0,
+            "has_sheet": sheet_path.is_file(),
+            "code": spec.get("code") or "",
+        })
+
+    niche_ids = sorted((vn.load().get("niches") or {}).keys())
+    return {
+        "learner": vector_learner.status(),
+        "counts": counts,
+        "items": filtered,
+        "rigs": rigs_list,
+        "niches": niche_ids,
+    }
+
+
+@remake_router.post("/vector-learn/run")
+def run_vector_learner_now(req: Optional[VectorLearnRunRequest] = None):
+    try:
+        from bkt_web import vector_learner
+    except ImportError:
+        import vector_learner
+    vector_learner.start()
+    target_name = (req.name if req else "").strip().lower()
+    if vector_learner.status().get("busy"):
+        vector_learner.wake()
+        return {"ok": True, "busy": vector_learner.status().get("busy"), "message": f"Worker đang học '{vector_learner.status().get('busy')}', đã đánh thức hàng đợi"}
+    if target_name:
+        threading.Thread(
+            target=vector_learner.learn_item_now,
+            args=(target_name,),
+            daemon=True,
+        ).start()
+    else:
+        vector_learner.wake()
+    return {
+        "ok": True,
+        "target": target_name,
+        "message": f"Đã bắt đầu học '{target_name}'" if target_name else "Đã bắt đầu học đối tượng kế tiếp trong hàng đợi",
+    }
+
+
+@remake_router.post("/vector-learn/report")
+def report_vector_learn_items(req: VectorLearnReportRequest):
+    try:
+        from bkt_web import source_remake, vector_learner, vector_learning
+    except ImportError:
+        import source_remake, vector_learner, vector_learning
+    cleaned = [source_remake._norm(n) for n in (req.names or []) if source_remake._norm(n)]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Cần nhập ít nhất 1 tên đối tượng bằng tiếng Anh")
+    vector_learning.report(cleaned, niche=req.niche.strip())
+    vector_learner.start()
+    vector_learner.wake()
+    return {"ok": True, "added": cleaned, "message": f"Đã thêm {len(cleaned)} đối tượng vào hàng đợi tự học"}
+
+
+@remake_router.post("/vector-learn/item-status")
+def set_vector_learn_item_status(req: VectorLearnStatusRequest):
+    try:
+        from bkt_web import vector_learner, vector_learning
+    except ImportError:
+        import vector_learner, vector_learning
+    try:
+        vector_learning.set_status(req.name.strip().lower(), req.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if req.status == "pending":
+        vector_learner.start()
+        vector_learner.wake()
+    return {"ok": True, "name": req.name, "status": req.status}
+
+
+@remake_router.post("/vector-learn/retry-failed")
+def retry_failed_vector_learn_items():
+    try:
+        from bkt_web import vector_learner, vector_learning
+    except ImportError:
+        import vector_learner, vector_learning
+    failed = vector_learning.items("failed")
+    for it in failed:
+        vector_learning.set_status(it["name"], "pending")
+    vector_learner.start()
+    vector_learner.wake()
+    return {"ok": True, "count": len(failed), "message": f"Đã đưa {len(failed)} mục lỗi về hàng đợi chờ học"}
+
+
+@remake_router.delete("/vector-learn/rigs/{rig_id}")
+def delete_learned_rig(rig_id: str):
+    if not re.fullmatch(r"learned_[a-z0-9_]{1,60}", rig_id):
+        raise HTTPException(status_code=400, detail="Mã rig không hợp lệ")
+    try:
+        from bkt_web import vector_learned, vector_learning
+    except ImportError:
+        import vector_learned, vector_learning
+    spec = vector_learned.rigs().get(rig_id)
+    if not spec:
+        raise HTTPException(status_code=404, detail="Không tìm thấy rig này")
+    name = spec.get("name")
+    vector_learned.remove(rig_id)
+    if name:
+        try:
+            vector_learning.set_status(name, "pending")
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": True, "deleted": rig_id}
+
+
+@remake_router.get("/vector-learn/sheet/{rig_id}")
+def get_learned_rig_sheet(rig_id: str):
+    if not re.fullmatch(r"learned_[a-z0-9_]{1,60}", rig_id):
+        raise HTTPException(status_code=400, detail="Mã rig không hợp lệ")
+    try:
+        from bkt_web import vector_learned, vector_learner
+    except ImportError:
+        import vector_learned, vector_learner
+    spec = vector_learned.rigs().get(rig_id) or {}
+    cand = Path(spec["sheet"]) if spec.get("sheet") else (vector_learner.SHEETS / f"{rig_id}.png")
+    if not cand.is_file():
+        raise HTTPException(status_code=404, detail="Chưa có ảnh sheet cho rig này")
+    return FileResponse(str(cand), media_type="image/png")
+

@@ -9,7 +9,9 @@ Model không giữ lại trong RAM giữa các lần gọi (server chạy lâu, 
 
 from __future__ import annotations
 
+import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
@@ -23,7 +25,8 @@ def model(size: str = "small", keep: bool = False):
     with _lock:
         if size in _models:
             return _models[size]
-        m = WhisperModel(size, device="cpu", compute_type="int8")
+        threads = max(1, int(os.environ.get("TOKMATRIX_WHISPER_THREADS", "2") or 2))
+        m = WhisperModel(size, device="cpu", compute_type="int8", cpu_threads=threads)
         if keep:
             _models[size] = m
         return m
@@ -41,4 +44,5 @@ def transcribe(audio: Union[str, Path], *, size: str = "small", language: Option
             item["words"] = [[round(float(w.start), 2), round(float(w.end), 2), w.word.strip()] for w in (s.words or [])]
         if item["text"] or item.get("words"):
             segments.append(item)
+        time.sleep(0.001)
     return {"language": info.language, "probability": round(float(info.language_probability), 4), "segments": segments}

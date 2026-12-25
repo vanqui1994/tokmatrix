@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -182,6 +183,9 @@ DEFAULT_CONFIG = {
     "profile_blob_keep_hours": "24",
     "story_remake_work_keep_hours": "2",
     "muse_remake_purge": "1",
+    # Điều tiết sản xuất theo tồn kho từng kênh (QUEUED + READY_TO_PUBLISH): kênh đã có ≥ N video chờ đăng
+    # sẽ tạm nhường lượt lập plan/chạy batch cho kênh thiếu bài (0 = tắt).
+    "max_inventory_per_channel": "12",
 }
 # = RENDERABLE_ENGINES của native-engine-adapter.mjs
 ENGINE_IDS = ("mystery", "newspaper", "vox", "folklore", "kinetic", "science",
@@ -214,6 +218,7 @@ _INT_RANGES = {
     "story_remake_work_keep_hours": (0, 720),
     "muse_remake_purge": (0, 1),
     "topic_subject_gap_days": (0, 30),
+    "max_inventory_per_channel": (0, 200),
 }
 TOPIC_SOURCES = ("curated", "file", "matrix")
 
@@ -253,8 +258,10 @@ def validate_config(key: str, value: str) -> str:
         raise ValueError(f"topic_source phải là một trong {', '.join(TOPIC_SOURCES)}")
     if key == "archive_rclone_remote" and value and (":" not in value or value.startswith(("-", ":")) or any(c in value for c in "\n\r\0")):
         raise ValueError("archive_rclone_remote phải có dạng <remote>:<thư mục>, vd gdrive:TokMatrix/archive")
-    if key == "archive_vps_dir" and value and not value.startswith("/"):
-        raise ValueError("archive_vps_dir phải là đường dẫn tuyệt đối")
+    if key == "archive_vps_host" and value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}", value):
+        raise ValueError("archive_vps_host không hợp lệ")
+    if key == "archive_vps_dir" and value and (not re.fullmatch(r"/[A-Za-z0-9._/-]+", value) or ".." in value.split("/")):
+        raise ValueError("archive_vps_dir phải là đường dẫn tuyệt đối hợp lệ")
     if key == "dup_check_mode" and value not in ("off", "report", "block"):
         raise ValueError("dup_check_mode phải là off, report hoặc block")
     if key == "dup_frames_threshold":
@@ -493,6 +500,20 @@ def niche_last_started() -> Dict[str, str]:
             "WHERE started_at IS NOT NULL AND started_at != '' GROUP BY niche_id"
         ).fetchall()
         return {niche: started for niche, started in rows}
+    finally:
+        conn.close()
+
+
+def channel_last_started() -> Dict[str, str]:
+    """matrix_channel_id → started_at (ISO) của batch gần nhất; kênh chưa từng chạy không có trong dict."""
+    conn = adb()
+    try:
+        rows = conn.execute(
+            "SELECT matrix_channel_id, MAX(started_at) FROM autopilot_plans "
+            "WHERE matrix_channel_id IS NOT NULL AND matrix_channel_id != '' "
+            "AND started_at IS NOT NULL AND started_at != '' GROUP BY matrix_channel_id"
+        ).fetchall()
+        return {channel_id: started for channel_id, started in rows}
     finally:
         conn.close()
 
