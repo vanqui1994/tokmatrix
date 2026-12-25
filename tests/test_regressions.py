@@ -6,6 +6,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import httpx
@@ -89,6 +90,36 @@ class FfmpegRenderCmdTest(unittest.TestCase):
         self.assertIn(("-map", "1:a"), pairs)
         self.assertNotIn(("-map", "0:a?"), pairs)
 
+    def test_duet_above_below_modes_use_vstack_and_correct_input_order(self):
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as f2:
+            cmd_ab = self._cmd(duet_mode="above_below", duet_input_path=f2.name)
+            fc_ab = cmd_ab[cmd_ab.index("-filter_complex") + 1]
+            self.assertIn("[v_duet][v_main]vstack=inputs=2", fc_ab)
+
+            cmd_abs = self._cmd(duet_mode="above_below_swapped", duet_input_path=f2.name)
+            fc_abs = cmd_abs[cmd_abs.index("-filter_complex") + 1]
+            self.assertIn("[v_main][v_duet]vstack=inputs=2", fc_abs)
+
+    def test_duet_two_side_modes_use_hstack_and_correct_input_order(self):
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as f2:
+            cmd_ts = self._cmd(duet_mode="two_side", duet_input_path=f2.name)
+            fc_ts = cmd_ts[cmd_ts.index("-filter_complex") + 1]
+            self.assertIn("[v_main][v_duet]hstack=inputs=2", fc_ts)
+
+            cmd_tss = self._cmd(duet_mode="two_side_swapped", duet_input_path=f2.name)
+            fc_tss = cmd_tss[cmd_tss.index("-filter_complex") + 1]
+            self.assertIn("[v_duet][v_main]hstack=inputs=2", fc_tss)
+
+    def test_trim_volume_and_anti_reup_flags(self):
+        cmd = self._cmd(cut_start=2.5, cut_end=15.0, volume=1.5, anti_reup=True)
+        pairs = self._pairs(cmd)
+        self.assertIn(("-ss", "2.5"), pairs)
+        self.assertIn(("-t", "15"), pairs)
+        self.assertIn(("-map_metadata", "-1"), pairs)
+        af_val = cmd[cmd.index("-af") + 1]
+        self.assertIn("volume=1.5", af_val)
+
+
 
 class ScreenshotMediaTypeTest(unittest.TestCase):
     """Khai PNG là JPEG sẽ bị các API vision từ chối request."""
@@ -157,6 +188,12 @@ class DistinctVpnPickTest(unittest.TestCase):
     `is_vpn_config_alive` sẽ loại sạch, và bật nó lên còn khiến unit test đi
     phân giải DNS thật.
     """
+
+    def setUp(self):
+        # không để danh sách server chết thật trên máy (.dead_vpn_configs.json) làm lệch phép đếm
+        patch = mock.patch.dict(vpn_manager._DEAD_CONFIGS, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_picks_without_replacement(self):
         catalog = {"DE": [{"rel_path": f"NordVPN_Germany/Standard_P2P/Berlin/de{i}.conf"} for i in range(50)]}

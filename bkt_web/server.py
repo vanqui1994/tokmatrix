@@ -2861,6 +2861,48 @@ async def scan_channel_videos_guest(ch_id: int, max_items: int = 60):
             "message": f"Đã quét {len(videos)} video của @{result['username']} "
                        f"(khách, {'qua VPN của kênh' if result['via'] == 'vpn' else 'không VPN'})"}
 
+@app.post("/api/channels/{ch_id}/scan-videos-guest")
+async def scan_channel_videos_guest(ch_id: int, max_items: int = 60):
+    """Quét danh sách video như khách, không cookie (tiktok_guest); TikTok chặn mềm thì quét lại qua VPN riêng của kênh.
+
+    Video đã lưu chỉ bị thay khi TikTok trả danh sách; lỗi thì giữ nguyên cache.
+    """
+    conn = connect_db(DB_PATH)
+    try:
+        row = conn.execute("SELECT username, note, original_country, country FROM channels WHERE id=?", (ch_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Kênh không tồn tại")
+    username = (row[0] or "").strip() or (row[1] or "").split(" ")[0].split("(")[0].strip().replace("@", "")
+    try:
+        result = await stats_routes.guest_items(username, max_items=max_items)
+    except tiktok_guest.GuestScanError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=f"{exc.detail}. Dữ liệu cache cũ được giữ nguyên.") from exc
+    country = row[2] or row[3] or "DE"
+    videos = [evaluate_video_diagnostics(item, channel_country=country, author_username=result["username"])
+              for item in result["items"]]
+    conn = connect_db(DB_PATH)
+    try:
+        store_channel_videos(conn.cursor(), ch_id, videos, replace=True)
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        account_pacing.export_health_snapshot()
+    except Exception:
+        pass
+    actions: Dict[str, int] = {}
+    for v in videos:
+        actions[v["meta_action"]] = actions.get(v["meta_action"], 0) + 1
+    strategy = tiktok_metadata.analyze_channel_strategy(videos)
+    return {"count": len(videos), "pages": result["pages"], "has_more": result["has_more"], "actions": actions,
+            "strategy": strategy, "via": result["via"],
+            "message": f"Đã quét {len(videos)} video của @{result['username']} "
+                       f"(khách, {'qua VPN của kênh' if result['via'] == 'vpn' else 'không VPN'})"}
+
 @app.put("/api/channels/{ch_id:int}")
 def update_channel_note(ch_id: int, item: UpdateNoteItem):
     conn = connect_db(DB_PATH)
@@ -4034,6 +4076,14 @@ async def api_publish_now(req: PublishNowRequest, background_tasks: BackgroundTa
         raise HTTPException(status_code=403, detail="Kênh KR được cách ly khỏi VPS — chỉ đăng qua Redroid Xeon")
 
     if not UPLOAD_LOCK.acquire(blocking=False):
+        if not req.task_id:
+            # Task vừa tạo ở trên sẽ bị scheduler đăng lại → bấm lại sau 409 thành đăng 2 lần.
+            c2 = connect_db(DB_PATH)
+            try:
+                c2.execute("UPDATE upload_tasks SET status='CANCELLED' WHERE id=? AND status IN ('QUEUED','PENDING')", (task_id,))
+                c2.commit()
+            finally:
+                c2.close()
         return JSONResponse(status_code=409, content={"message": "Đang có phiên đăng video khác đang chạy!", "success": False})
 
     task_id = req.task_id
@@ -5131,6 +5181,10 @@ def run_upload_scheduler():
             finally:
                 if pre_conn is not None:
                     pre_conn.close()
+        with active_lock:
+            free_slots = max_workers - len(active_channels)
+        if free_slots <= 0:
+            continue
         with active_lock:
             free_slots = max_workers - len(active_channels)
         if free_slots <= 0:

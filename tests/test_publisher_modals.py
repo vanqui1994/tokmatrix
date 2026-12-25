@@ -133,9 +133,10 @@ class CjkCaptionTest(unittest.TestCase):
         from bkt_web.tiktok_publisher import caption_chunks
         chunks = caption_chunks(self.KO)
         self.assertEqual("".join(c for _, c in chunks), self.KO)
-        self.assertEqual(chunks[0], ("insert", "공간은 무한히 쪼개질까?"))
-        self.assertIn(("insert", "아킬레우스가 거북이를 추월하지 못한다."), chunks)
-        self.assertIn(("type", "\n\n#philosophy #paradox #"), chunks)
+        # dấu câu ASCII cuối cụm được gõ phím (an toàn), chữ Hàn chèn nguyên cụm
+        self.assertEqual(chunks[0], ("insert", "공간은 무한히 쪼개질까"))
+        self.assertIn(("insert", "아킬레우스가 거북이를 추월하지 못한다"), chunks)
+        self.assertIn(("type", ".\n\n#philosophy #paradox #"), chunks)
         self.assertEqual(caption_chunks("Crustaceans duel. #ocean"), [("type", "Crustaceans duel. #ocean")])
 
     def test_caption_lands_verbatim_in_an_editor(self):
