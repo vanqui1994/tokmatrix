@@ -414,10 +414,11 @@ def save_cs_settings(
 
 
 def _probe_tiktok_handle_match(handle_or_name: str) -> Dict[str, Any]:
-    """Kiểm tra nhanh trên TikTok xem handle của kênh YouTube đã tồn tại trên TikTok chưa (qua oEmbed + trang profile)."""
+    """Kiểm tra nhanh trên TikTok xem handle của kênh YouTube đã tồn tại trên TikTok chưa (qua oEmbed + trang profile).
+    `checked` chỉ True khi TikTok trả lời rõ (có tài khoản, hoặc mã 10221/10202 = không tồn tại); lỗi mạng/bị chặn → False."""
     clean_handle = re.sub(r"[^a-zA-Z0-9._]", "", (handle_or_name or "").lstrip("@")).lower()
     if len(clean_handle) < 3:
-        return {"matched": False, "tiktok_handle": "", "followers": 0, "url": ""}
+        return {"matched": False, "checked": False, "tiktok_handle": "", "followers": 0, "url": ""}
     url = f"https://www.tiktok.com/@{clean_handle}"
     oembed_url = f"https://www.tiktok.com/oembed?url={url}"
     sess = cffi_requests.Session(impersonate="chrome120")
@@ -433,27 +434,27 @@ def _probe_tiktok_handle_match(handle_or_name: str) -> Dict[str, Any]:
             except Exception:
                 pass
             return {
-                "matched": True,
+                "matched": True, "checked": True,
                 "tiktok_handle": f"@{clean_handle}",
                 "followers": flw,
                 "url": url,
             }
         resp = sess.get(url, timeout=8, allow_redirects=True)
-        if resp.status_code != 200 or '"statusCode":10221' in resp.text or '"statusCode":10202' in resp.text:
-            return {"matched": False, "tiktok_handle": "", "followers": 0, "url": ""}
+        if resp.status_code == 200 and re.search(r'"statusCode":(?:10221|10202)\b', resp.text):
+            return {"matched": False, "checked": True, "tiktok_handle": "", "followers": 0, "url": ""}
         m_flw = re.search(r'"followerCount"\s*:\s*(\d+)', resp.text)
         m_uid = re.search(r'"uniqueId"\s*:\s*"([^"]+)"', resp.text)
         if m_uid and m_uid.group(1).lower() == clean_handle:
             flw = int(m_flw.group(1)) if m_flw else 0
             return {
-                "matched": True,
+                "matched": True, "checked": True,
                 "tiktok_handle": f"@{m_uid.group(1)}",
                 "followers": flw,
                 "url": f"https://www.tiktok.com/@{m_uid.group(1)}",
             }
-        return {"matched": False, "tiktok_handle": "", "followers": 0, "url": ""}
+        return {"matched": False, "checked": False, "tiktok_handle": "", "followers": 0, "url": ""}
     except Exception:
-        return {"matched": False, "tiktok_handle": "", "followers": 0, "url": ""}
+        return {"matched": False, "checked": False, "tiktok_handle": "", "followers": 0, "url": ""}
     finally:
         sess.close()
 
@@ -474,7 +475,7 @@ def verify_cs_candidates_tiktok_batch(country: str = "", topic_group: str = "", 
         probe = _probe_tiktok_handle_match(str(r.get("handle") or r.get("name") or ""))
         if probe.get("matched"):
             return (rid, "MATCHED_ON_TIKTOK", str(probe.get("tiktok_handle") or ""), int(probe.get("followers") or 0), str(probe.get("url") or ""))
-        return (rid, "UNCLAIMED_GOLDMINE", "", 0, "")
+        return (rid, "UNCLAIMED_GOLDMINE" if probe.get("checked") else "UNCHECKED", "", 0, "")
 
     with ThreadPoolExecutor(max_workers=max(1, min(20, int(max_workers or 10)))) as ex:
         futs = [ex.submit(_check_one, r) for r in rows]
@@ -502,7 +503,7 @@ def verify_cs_candidates_tiktok_batch(country: str = "", topic_group: str = "", 
                     """,
                     (f"ttm_{rid}", rid, tt_h, tt_url, tt_flw, now_ts),
                 )
-            else:
+            elif st == "UNCLAIMED_GOLDMINE":
                 gold_cnt += 1
         conn.commit()
     finally:
@@ -863,7 +864,7 @@ def search_youtube_niche_channels(
             elif pr.get("matched"):
                 tt_status, tt_handle, tt_flw = "MATCHED_ON_TIKTOK", str(pr.get("tiktok_handle") or ""), int(pr.get("followers") or 0)
             else:
-                tt_status, tt_handle, tt_flw = "UNCLAIMED_GOLDMINE", "", 0
+                tt_status, tt_handle, tt_flw = "UNCLAIMED_GOLDMINE" if pr.get("checked") else "UNCHECKED", "", 0
             samples_clean = _clean_sample_videos(cand.get("samples") or [])
             samples_json = json.dumps(samples_clean, ensure_ascii=False) if samples_clean else ""
             conn.execute(
@@ -5529,6 +5530,8 @@ def check_tiktok_username_availability(unique_id: str, channel_id: int = 0) -> D
 
         probe = _probe_tiktok_handle_match(uid)
         exists = bool(probe.get("matched"))
+        if not probe.get("checked"):
+            return {"ok": False, "unique_id": uid, "available": False, "error": "TikTok không trả lời rõ, hãy thử lại"}
         return {
             "ok": True,
             "unique_id": uid,

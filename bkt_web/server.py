@@ -163,6 +163,8 @@ except ImportError:
     from routes import media_routes, stats_routes, system_routes, vpn_routes
 for _r in (stats_routes, system_routes, vpn_routes, media_routes):
     app.include_router(_r.router)
+from bkt_web import channel_source
+app.include_router(channel_source.router)
 build_ffmpeg_render_cmd = media_routes.build_ffmpeg_render_cmd  # giữ tên cũ (test_regressions)
 
 # Token phiên được giữ lại qua các lần khởi động lại server.

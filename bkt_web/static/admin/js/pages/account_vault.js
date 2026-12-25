@@ -132,6 +132,7 @@
       let country = '';
       let onlyFilter = 'all';
       let data = { rows: [], countries: [], counts: {} };
+      let sources = {};
       let clockOffsetMs = 0;
       const mailCodes = new Map();
 
@@ -204,6 +205,18 @@
           : `<button type="button" class="btn btn-sm btn-outline-danger text-nowrap" data-action="moveOne" data-target="shadowban" data-src="${esc(r.source)}" data-id="${r.id}" title="Đưa sang Acc bị Shadowban (ngâm VPN 24h)"><i class="bi bi-arrow-right-circle me-1"></i>Shadowban</button>`;
       };
 
+      const sourceOf = (r) => (r.source === 'channels' ? sources[r.id] : null);
+      const renderSourceCell = (r) => {
+        const s = sourceOf(r);
+        if (!s) return '<span class="text-body-secondary small">—</span>';
+        const label = s.name || s.source;
+        const src = !s.source ? '<span class="badge text-bg-warning">Chưa có nguồn</span>'
+          : /^https?:\/\//i.test(s.source) ? `<a href="${esc(s.source)}" target="_blank" rel="noopener" class="text-decoration-none">${esc(label)}</a>` : esc(label);
+        return `<div class="text-truncate" style="max-width:180px" title="${esc(s.source)}">${src}</div>
+          <div class="cell-sub">${esc(s.topic || 'chưa có chủ đề')}</div>
+          ${r.is_dead ? '' : `<button type="button" class="btn btn-sm btn-outline-primary text-nowrap mt-1" data-action="changeSource" data-key="${esc(r.key)}"><i class="bi bi-search me-1"></i>Tìm &amp; đổi nguồn</button>`}`;
+      };
+
       const patchCell = (attr, key, renderFn) => {
         const row = data.rows.find((x) => x.key === key);
         const cur = ctx.el.querySelector(`[${attr}="${CSS.escape(key)}"]`);
@@ -230,6 +243,7 @@
             <option value="mail">Chỉ acc có Mail</option>
             <option value="getmail">Chỉ acc lấy được Code Mail</option>
             <option value="2fa">Chỉ acc có 2FA</option>
+            <option value="nosource">Chỉ acc chưa có nguồn</option>
           </select>
           <button type="button" class="btn btn-sm btn-outline-danger" data-action="moveSel" data-bulk-btn>
             <i class="bi bi-arrow-right-circle me-1"></i>Chuyển đã chọn → Shadowban
@@ -251,6 +265,12 @@
               return `<div class="d-flex align-items-center gap-1"><span class="mono text-body-secondary">#${r.id}</span>${userHtml}${copyBtn(u, 'ID TikTok')}</div>`
                 + `<div class="cell-sub text-truncate" style="max-width:185px" title="${esc(subTitle)}">${esc(r.status || '—')}${r.health_reason ? ` · ${esc(r.health_reason)}` : ''}</div>`;
             },
+          },
+          {
+            key: 'yt_source', label: 'Nguồn / Chủ đề', width: '195px',
+            sort: (r) => { const s = sourceOf(r); return s ? `${s.topic} ${s.name}` : ''; },
+            text: (r) => { const s = sourceOf(r); return s ? `${s.name} ${s.source} ${s.topic}` : ''; },
+            render: renderSourceCell,
           },
           { key: 'country', label: 'Quốc gia', width: '92px', render: (r) => countryCell(r.country) },
           {
@@ -287,6 +307,7 @@
         if (onlyFilter === 'mail' && !r.email) return false;
         if (onlyFilter === 'getmail' && !r.can_get_mail) return false;
         if (onlyFilter === '2fa' && !r.has_2fa) return false;
+        if (onlyFilter === 'nosource' && (!sourceOf(r) || sourceOf(r).source)) return false;
         return true;
       });
 
@@ -363,7 +384,10 @@
 
       const load = async () => {
         table.setLoading(true);
-        data = await api.get(`/api/account-vault?source=${encodeURIComponent(source)}`);
+        [data, sources] = await Promise.all([
+          api.get(`/api/account-vault?source=${encodeURIComponent(source)}`),
+          api.get('/api/channel-sources', undefined, { quiet: true }).then((r) => r.sources || {}, () => ({})),
+        ]);
         if (data.server_time) clockOffsetMs = Number(data.server_time) * 1000 - Date.now();
         renderSum();
         syncCountries();
@@ -385,6 +409,10 @@
 
       bindActions(ctx.el, {
         reload: () => load(),
+        changeSource(el) {
+          const r = data.rows.find((x) => x.key === el.dataset.key);
+          if (r) App.showSource({ id: r.id, username: r.username }, load);
+        },
         async syncChannels(el) {
           el.disabled = true;
           try {

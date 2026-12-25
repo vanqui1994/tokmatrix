@@ -2538,6 +2538,7 @@
               <li><a class="dropdown-item" href="#" data-action="reslot-one" data-id="${c.id}"><i class="bi bi-calendar2-range me-2 text-info"></i>Rải lại lịch giờ vàng (${esc(c.health?.home_hour_local || 'bản địa')})</a></li>
               <li><hr class="dropdown-divider"></li>
               <li><a class="dropdown-item" href="#" data-action="inspect" data-id="${c.id}"><i class="bi bi-heart-pulse me-2 text-danger"></i>Chẩn đoán 360° &amp; Xây kênh</a></li>
+              <li><a class="dropdown-item fw-semibold text-primary" href="#" data-action="change-source" data-id="${c.id}"><i class="bi bi-youtube me-2 text-danger"></i>Tìm &amp; đổi nguồn…</a></li>
               <li><a class="dropdown-item" href="#" data-action="studio" data-id="${c.id}"><i class="bi bi-bar-chart-line me-2"></i>Studio / Ví thật</a></li>
               <li><a class="dropdown-item" href="#" data-action="history" data-id="${c.id}"><i class="bi bi-graph-up me-2"></i>Lịch sử tăng trưởng</a></li>
               <li><a class="dropdown-item" href="#" data-action="note" data-id="${c.id}"><i class="bi bi-pencil me-2"></i>Ghi chú</a></li>
@@ -3655,6 +3656,7 @@
       videos: (el) => showVideos(byId(el), () => load(true)),
       studio: (el) => showStudio(byId(el)),
       history: (el) => showHistory(byId(el)),
+      'change-source': (el) => App.showSource(byId(el), () => load(true)),
       async note(el) {
         const c = byId(el);
         const v = await formModal({ title: 'Ghi chú kênh', fields: [{ name: 'note', label: 'Ghi chú', value: c.note }] });
