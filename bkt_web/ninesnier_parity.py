@@ -1358,6 +1358,23 @@ def fetch_youtube_channel_avatar_and_info(
     }
 
 
+def fixed_source(config: Any) -> str:
+    """Nguồn 1-1 đã gán cho kênh ('' = chưa gán). Đã có nguồn thì không luồng tự động nào được đổi."""
+    if not isinstance(config, dict):
+        return ""
+    for key in ("yt_url", "source_channel"):
+        val = str(config.get(key) or "").strip()
+        if val and val != "[AUTO_BY_ASSIGNED]":
+            return val
+    return ""
+
+
+def fixed_topic(config: Any) -> str:
+    """Chủ đề đã gán; AUTO_<nước> chỉ là giá trị giữ chỗ nên coi như chưa gán."""
+    topic = str(config.get("topic_group") or "").strip() if isinstance(config, dict) else ""
+    return "" if topic.upper().startswith("AUTO_") else topic
+
+
 def assign_youtube_channels_by_country_one_to_one(
     country: str = "",
     topic_group: str = "",
@@ -1372,7 +1389,10 @@ def assign_youtube_channels_by_country_one_to_one(
     - Đảm bảo 1 Kênh YouTube chỉ gán cho đúng 1 Acc TikTok duy nhất (chống trùng nguồn giữa các acc).
     - Tự động tải Avatar thật (800x800 PNG đã biến đổi dHash), Link kênh, Tên kênh, @handle, Chủ đề.
     - Lưu đầy đủ vào `channels.raise_config` (JSON), `channels.note`, `channels.upload_folder`, `cs_candidates` và `gv_channels`.
+    - Kênh đã có nguồn được giữ nguyên; `overwrite_existing` chỉ có tác dụng khi chỉ đích danh kênh qua `target_channel_ids`.
+    - Kênh đã có chủ đề nhưng thiếu nguồn chỉ nhận nguồn cùng chủ đề.
     """
+    overwrite_existing = bool(overwrite_existing and target_channel_ids)
     from concurrent.futures import ThreadPoolExecutor
 
     ensure_ninesnier_parity_schema()
@@ -1476,18 +1496,18 @@ def assign_youtube_channels_by_country_one_to_one(
         cc_ch = str(ch[2] or "DE").strip().upper()
         if cc_ch == "UK":
             cc_ch = "GB"
-        rcfg_raw = str(ch[4] or "").strip()
-        if not overwrite_existing and rcfg_raw:
-            try:
-                rc_obj = json.loads(rcfg_raw)
-                if rc_obj.get("yt_channel_id") or rc_obj.get("yt_url"):
-                    continue
-            except Exception:
-                pass
-        pool = cands_by_cc.get(cc_ch) or []
-        if not pool:
+        try:
+            rc_obj = json.loads(str(ch[4] or "").strip() or "{}")
+        except ValueError:
+            rc_obj = {}
+        if not overwrite_existing and (fixed_source(rc_obj) or (isinstance(rc_obj, dict) and rc_obj.get("yt_channel_id"))):
             continue
-        chosen_yt = pool.pop(0)
+        pool = cands_by_cc.get(cc_ch) or []
+        want_topic = "" if overwrite_existing else fixed_topic(rc_obj)
+        pick = next((i for i, c in enumerate(pool) if not want_topic or str(c.get("topic_group") or "").strip() == want_topic), None)
+        if pick is None:
+            continue
+        chosen_yt = pool.pop(pick)
         pairs.append((ch, chosen_yt))
 
     if not pairs:
@@ -1495,7 +1515,7 @@ def assign_youtube_channels_by_country_one_to_one(
             "ok": False,
             "assigned_count": 0,
             "assignments": [],
-            "msg": "Không tìm thấy cặp Acc TikTok <-> Kênh YouTube CSV cùng quốc gia nào chưa gán (hãy bật 'Ghi đè kênh đã gán' nếu muốn gán lại)!",
+            "msg": "Không tìm thấy cặp Acc TikTok <-> Kênh YouTube CSV cùng quốc gia nào chưa gán (kênh đã gán được giữ cố định 1-1)!",
         }
 
     # Tải song song Avatar thật của các kênh YouTube được chọn
@@ -1602,6 +1622,10 @@ def assign_youtube_channels_by_country_one_to_one(
                 c_db.execute(
                     "UPDATE channels SET country=?, upload_folder=?, note=?, raise_config=? WHERE id=?",
                     (cc_ch, up_dir_s, new_note, rcfg_json, cid),
+                )
+                c_db.execute(
+                    "UPDATE cs_candidates SET assigned_channel_id=0, assigned_username='' WHERE assigned_channel_id=? AND yt_channel_id<>?",
+                    (cid, ycid),
                 )
                 c_db.execute(
                     """UPDATE cs_candidates

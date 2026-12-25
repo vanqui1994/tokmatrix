@@ -5539,6 +5539,7 @@ def api_ninesnier_channel_assign_one_to_one(payload: dict = Body(default={})):
         only_goldmine=bool(payload.get("only_goldmine", False)),
         fetch_avatar=bool(payload.get("fetch_avatar", True)),
         overwrite_existing=bool(payload.get("overwrite", False)),
+        target_channel_ids=[int(x) for x in (payload.get("target_channel_ids") or [])] or None,
     )
 
 

@@ -14416,6 +14416,7 @@ def auto_reup_channel_to_accounts_sync(
         yt_av_url = ""
         yt_title_str = ""
         yt_handle_str = f"@{cur_src_slug}"
+        av_info: Dict[str, Any] = {}
         first_yt_url = next(
             (p.strip() for p in re.split(r"[\n,;]+", cur_src_url) if "youtube" in p.lower() or "youtu.be" in p.lower()),
             "",
@@ -14439,6 +14440,8 @@ def auto_reup_channel_to_accounts_sync(
         ch_upload_dir = uploads_root / f"{eff_cc}_ch{ch_id}_{cur_src_slug}"
         ch_upload_dir.mkdir(parents=True, exist_ok=True)
 
+        from bkt_web.ninesnier_parity import fixed_source
+        source_is_fixed_other = False
         for dbf in unique_dbs:
             c_db = sqlite3.connect(str(dbf), timeout=30.0)
             ch_cols_d = {r[1] for r in c_db.execute("PRAGMA table_info(channels)").fetchall()}
@@ -14451,9 +14454,27 @@ def auto_reup_channel_to_accounts_sync(
                 rc_obj = json.loads(prev_rc) if prev_rc.strip().startswith("{") else {}
             except Exception:
                 rc_obj = {}
+            # Nguồn 1-1 là cố định: đọc lại ngay trước khi ghi. Nguồn dùng lần này khác nguồn đang gán (người dùng dán link lẻ,
+            # hoặc kênh vừa được gán lại trong lúc chạy), hay 1 link chia cho nhiều kênh → chỉ dùng cho lượt này, không ghi vào kênh.
+            fixed_src = fixed_source(rc_obj)
+            if (fixed_src and fixed_src != cur_src_url) or (not fixed_src and (assigned_mode or (not is_one_to_one and len(clean_ids) > 1))):
+                primary_db = dbf == unique_dbs[0]
+                source_is_fixed_other = source_is_fixed_other or primary_db
+                c_db.execute(
+                    "UPDATE channels SET country=?, vpn_config=?, vpn_location=?, nord_host=? WHERE id=?",
+                    (eff_cc, vpn_conf, vpn_loc, nord_host, ch_id),
+                )
+                c_db.commit()
+                c_db.close()
+                if primary_db:
+                    _log(f"  📌 Kênh #{ch_id} giữ nguyên nguồn gán ({fixed_src or 'chưa gán'}); {cur_src_url} chỉ dùng cho lượt này.")
+                continue
             is_multi_src = len([p for p in re.split(r"[\n,;]+", cur_src_url) if p.strip()]) > 1
+            if fixed_src and not (first_yt_url and av_info.get("handle")):
+                # slug đổi '-' và '.' thành '_' nên không được đè handle thật
+                yt_handle_str = str(rc_obj.get("yt_handle") or yt_handle_str)
             rc_obj.update({
-                "source_channel": (rc_obj.get("source_channel") or cur_src_url) if is_multi_src else (yt_handle_str or cur_src_url),
+                "source_channel": (rc_obj.get("source_channel") or cur_src_url) if (is_multi_src or fixed_src) else (yt_handle_str or cur_src_url),
                 "source_platform": (rc_obj.get("source_platform") or "auto") if (assigned_mode and source_platform == "auto") else source_platform,
                 "yt_url": cur_src_url,
                 "yt_name": yt_title_str or rc_obj.get("yt_name") or cur_src_slug,
@@ -14491,7 +14512,7 @@ def auto_reup_channel_to_accounts_sync(
             c_db.commit()
             c_db.close()
 
-        if sync_channel_avatar and yt_av_local and Path(yt_av_local).is_file() and not _stopped():
+        if sync_channel_avatar and not source_is_fixed_other and yt_av_local and Path(yt_av_local).is_file() and not _stopped():
             _log(f"  🎨 Đang đồng bộ Avatar Kênh YouTube ({Path(yt_av_local).name}) lên hồ sơ TikTok @{uname}...")
             try:
                 av_up_res = update_channel_profile_live(
@@ -14506,7 +14527,8 @@ def auto_reup_channel_to_accounts_sync(
                 _log(f"  ⚠️ Cảnh báo đồng bộ Avatar @{uname}: {e_av_up}")
 
         try:
-            gv_add_channel(url=cur_src_url, name=cur_src_slug, target_channel_id=ch_id, backfill_count=per_ch)
+            if not source_is_fixed_other:
+                gv_add_channel(url=cur_src_url, name=cur_src_slug, target_channel_id=ch_id, backfill_count=per_ch)
         except Exception:
             pass
 
@@ -17123,47 +17145,6 @@ def fix_zero_view_root_causes_fleet() -> Dict[str, Any]:
     }
 
 
-DEDICATED_DE_GOLDMINE_SOURCES: List[Tuple[str, str]] = [
-    ("@mrwissen2go", "MrWissen2go"),
-    ("@simplicissimus", "Simplicissimus"),
-    ("@kurzgesagt_de", "Dinge Erklärt – Kurzgesagt"),
-    ("@quarks", "Quarks"),
-    ("@terrax", "Terra X History & Natur"),
-    ("@galileo", "Galileo ProSieben"),
-    ("@strgf", "STRG_F"),
-    ("@pulsreportage", "PULS Reportage"),
-    ("@lohnt_sich_das", "Lohnt sich das? BR"),
-    ("@100sekundenphysik", "100SekundenPhysik"),
-    ("@doktorwhatson", "Doktor Whatson"),
-    ("@niklaskolorz", "Niklas Kolorz"),
-    ("@faktastisch", "Faktastisch"),
-    ("@wdraktuell", "WDR aktuell"),
-    ("@tagesschau", "tagesschau"),
-    ("@zdfheute", "ZDFheute Nachrichten"),
-    ("@artede", "ARTEde Reportage"),
-    ("@spiegeltv", "SPIEGEL TV"),
-    ("@sterntv", "stern TV"),
-    ("@kabeleinsdoku", "Kabel Eins Doku"),
-    ("@weltdoku", "WELT Documentary"),
-    ("@n24doku", "N24 Doku"),
-    ("@swrhandwerkskunst", "SWR Handwerkskunst"),
-    ("@brwissen", "BR Wissen"),
-    ("@ndrdoku", "NDR Doku"),
-    ("@hrfernsehen", "hr-fernsehen"),
-    ("@mdrwissen", "MDR Wissen"),
-    ("@rbb24", "rbb24"),
-    ("@wdrdoku", "WDR Doku"),
-    ("@zdfbesseresser", "ZDF besseresser"),
-    ("@ardmarktcheck", "ARD Marktcheck"),
-    ("@swrmarktcheck", "SWR Marktcheck"),
-    ("@ndrinfo", "NDR Info"),
-    ("@bayern1", "BAYERN 1"),
-    ("@dwdeutsch", "DW Deutsch"),
-    ("@zdfinfo", "ZDFinfo"),
-    ("@ardalpha", "ARD alpha"),
-]
-
-
 def audit_and_lock_duplicate_videos_fleet() -> Dict[str, Any]:
     """
     1. Đồng bộ toàn bộ lịch sử `upload_tasks` (679 SUCCESS + 178 QUEUED), `channel_videos` (717 bài đang sống),
@@ -17173,8 +17154,7 @@ def audit_and_lock_duplicate_videos_fleet() -> Dict[str, Any]:
        - Xoá các file tạm chưa edit (`raw_1080_*.mp4`, `*_concat_tmp.mp4`, `_part_*.mp4`).
        - Giữ lại trong `bkt_web/uploads/` ĐÚNG `178` file `.mp4` mới 100% đang chờ đăng (`status='QUEUED'`).
     3. Kiểm tra và hủy ngay nếu có bất kỳ task `QUEUED` nào trùng mã video gốc / SHA1 / tiêu đề với bài đã đăng.
-    4. Tách riêng kênh nguồn 1-1 cho toàn bộ các kênh đang dùng chung nguồn (`#47..#79`, `#266`) và 12 kênh chưa có nguồn,
-       đảm bảo 297/297 kênh mỗi kênh 1 nguồn độc lập (`shared_source_count == 0`).
+    Không gán lại kênh nguồn: nguồn/chủ đề của kênh là cố định.
     """
     db_targets = [DB_PATH]
     ws_db = Path("/Users/quinguyen/Code/SSMATool/bkt_web/bkt_channels.db")
@@ -17185,7 +17165,6 @@ def audit_and_lock_duplicate_videos_fleet() -> Dict[str, Any]:
     removed_temp_files = 0
     archived_orphan_files = 0
     blocked_duplicate_queued = 0
-    reassigned_unique_sources = 0
     ledger_total = 0
     remaining_clean_queued_files = 0
 
@@ -17333,91 +17312,6 @@ def audit_and_lock_duplicate_videos_fleet() -> Dict[str, Any]:
                     to_insert,
                 )
 
-            # Tách kênh nguồn 1-1 cho các kênh trùng nguồn hoặc chưa có nguồn
-            unassigned_gb = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, handle, url, name FROM cs_candidates WHERE country='GB' AND COALESCE(assigned_channel_id, 0)=0 ORDER BY id ASC"
-                ).fetchall()
-            ]
-            unassigned_kr = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, handle, url, name FROM cs_candidates WHERE country='KR' AND COALESCE(assigned_channel_id, 0)=0 ORDER BY id ASC"
-                ).fetchall()
-            ]
-            de_idx = 0
-            gb_idx = 0
-            kr_idx = 0
-            ch_rows = [
-                dict(r)
-                for r in conn.execute("SELECT id, username, country, note, raise_config FROM channels ORDER BY id ASC").fetchall()
-                if "THÙNG RÁC" not in str(r["note"] or "").upper()
-            ]
-            seen_sources: set = set()
-            for ch in ch_rows:
-                cid = int(ch["id"])
-                cc = str(ch["country"] or "DE").strip().upper()
-                try:
-                    rc = json.loads(ch["raise_config"] or "{}")
-                    if not isinstance(rc, dict):
-                        rc = {}
-                except Exception:
-                    rc = {}
-                cur_src = str(rc.get("yt_handle") or rc.get("source_channel") or rc.get("yt_url") or "").strip()
-                if not cur_src:
-                    m_n = re.search(r"\(Reup\s+(@[^\s•)]+)", str(ch["note"] or ""))
-                    if m_n:
-                        cur_src = m_n.group(1)
-                cur_key = cur_src.lower()
-                # Nếu kênh chưa có nguồn, hoặc nguồn bị trùng với kênh trước đó, hoặc 28 kênh DE (#47..#79) đang giữ nguồn US cũ (@isaiahgarza, @jimmydarts, @mdmotivator)
-                need_unique_src = (
-                    not cur_key
-                    or cur_key in seen_sources
-                    or cur_key in ("@isaiahgarza", "@jimmydarts", "@mdmotivator", "@https___www_youtube_com_____")
-                )
-                if need_unique_src:
-                    if cc == "GB" and gb_idx < len(unassigned_gb):
-                        cand = unassigned_gb[gb_idx]
-                        gb_idx += 1
-                        new_handle = str(cand["handle"] or "")
-                        new_url = str(cand["url"] or f"https://www.youtube.com/{new_handle}/shorts")
-                        new_name = str(cand["name"] or new_handle)
-                    elif cc == "KR" and kr_idx < len(unassigned_kr):
-                        cand = unassigned_kr[kr_idx]
-                        kr_idx += 1
-                        new_handle = str(cand["handle"] or "")
-                        new_url = str(cand["url"] or f"https://www.youtube.com/{new_handle}/shorts")
-                        new_name = str(cand["name"] or new_handle)
-                    else:
-                        while de_idx < len(DEDICATED_DE_GOLDMINE_SOURCES) and DEDICATED_DE_GOLDMINE_SOURCES[de_idx][0].lower() in seen_sources:
-                            de_idx += 1
-                        if de_idx < len(DEDICATED_DE_GOLDMINE_SOURCES):
-                            new_handle, new_name = DEDICATED_DE_GOLDMINE_SOURCES[de_idx]
-                            de_idx += 1
-                        else:
-                            new_handle, new_name = f"@de_goldmine_{cid}", f"DE Goldmine #{cid}"
-                        new_url = f"https://www.youtube.com/{new_handle}/shorts"
-                    rc["source_channel"] = new_handle
-                    rc["yt_handle"] = new_handle
-                    rc["yt_url"] = new_url
-                    rc["yt_name"] = new_name
-                    prev_note = re.sub(r"\s*\(Reup @[^)]*\)", "", str(ch["note"] or "")).strip()
-                    new_note = f"{prev_note} (Reup {new_handle} • {cc} • YT: {new_name})".strip()
-                    conn.execute(
-                        "UPDATE channels SET note=?, raise_config=? WHERE id=?",
-                        (new_note, json.dumps(rc, ensure_ascii=False), cid),
-                    )
-                    cur_key = new_handle.lower()
-                    if db_idx == 0:
-                        reassigned_unique_sources += 1
-                elif not rc.get("source_channel") and cur_src:
-                    rc["source_channel"] = cur_src
-                    rc["yt_handle"] = cur_src
-                    rc["yt_url"] = f"https://www.youtube.com/{cur_src}/shorts"
-                    conn.execute("UPDATE channels SET raise_config=? WHERE id=?", (json.dumps(rc, ensure_ascii=False), cid))
-                seen_sources.add(cur_key)
-
             if db_idx == 0:
                 ledger_total = int(conn.execute("SELECT COUNT(*) FROM used_video_ledger").fetchone()[0])
             conn.commit()
@@ -17432,7 +17326,6 @@ def audit_and_lock_duplicate_videos_fleet() -> Dict[str, Any]:
         "removed_temp_files": removed_temp_files,
         "blocked_duplicate_queued": blocked_duplicate_queued,
         "remaining_clean_queued_files": remaining_clean_queued_files,
-        "reassigned_unique_sources": reassigned_unique_sources,
     }
 
 
